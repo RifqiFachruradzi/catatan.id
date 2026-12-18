@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="catatan.id">
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f0c95c"/>
+      <stop offset="1" stop-color="#d4a73a"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="8" fill="url(#g)"/>
+  <g fill="none" stroke="#0b1730" stroke-linecap="round">
+    <path d="M21.2 10.1A8.2 8.2 0 1 0 21.2 21.9" stroke-width="3.1"/>
+    <path d="M12.6 13.9H23.4" stroke-width="2.2"/>
+    <path d="M12.6 18.1H19.6" stroke-width="2.2"/>
+  </g>
+  <circle cx="24.6" cy="22.4" r="1.9" fill="#0b1730"/>
+</svg>

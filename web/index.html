@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>catatan.id — Accounting & Financial Reporting</title>
+<link rel="icon" type="image/svg+xml" href="/img/logo.svg">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<div id="login" class="login hidden">
+  <form id="login-form" class="login-card" autocomplete="on">
+    <div class="brand brand-lg"><span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><g fill="none" stroke="currentColor" stroke-linecap="round"><path d="M21.2 10.1A8.2 8.2 0 1 0 21.2 21.9" stroke-width="3.1"/><path d="M12.6 13.9H23.4" stroke-width="2.2"/><path d="M12.6 18.1H19.6" stroke-width="2.2"/></g><circle cx="24.6" cy="22.4" r="1.9" fill="currentColor"/></svg></span><div><b>catatan.id</b><small>Accounting &amp; Financial Reporting</small></div></div>
+    <label>Username<input name="username" autocomplete="username" required autofocus></label>
+    <label>Password<input name="password" type="password" autocomplete="current-password" required></label>
+    <div id="login-dev" class="alert warn" hidden>Mode pengembangan: cukup isi username, password boleh dikosongkan.</div>
+    <div id="login-error" class="form-error"></div>
+    <button class="btn btn-gold btn-block" type="submit">Sign in</button>
+    <div class="login-hint">Demo users: <code>admin</code>, <code>akuntan</code>, <code>approver</code>, <code>auditor</code> — password <code>Demo#2026</code></div>
+  </form>
+</div>
+
+<div id="app" class="app hidden">
+  <aside class="sidebar" id="sidebar">
+    <div class="brand"><span class="logo" aria-hidden="true"><svg viewBox="0 0 32 32"><g fill="none" stroke="currentColor" stroke-linecap="round"><path d="M21.2 10.1A8.2 8.2 0 1 0 21.2 21.9" stroke-width="3.1"/><path d="M12.6 13.9H23.4" stroke-width="2.2"/><path d="M12.6 18.1H19.6" stroke-width="2.2"/></g><circle cx="24.6" cy="22.4" r="1.9" fill="currentColor"/></svg></span><div><b>catatan.id</b><small>Enterprise Ledger</small></div></div>
+    <nav id="nav"></nav>
+    <div class="sidebar-foot" id="sidebar-foot"></div>
+  </aside>
+  <div class="main">
+    <header class="topbar">
+      <button class="icon-btn mobile-only" id="menu-btn" aria-label="Menu">☰</button>
+      <div class="crumbs" id="crumbs"></div>
+      <div class="topbar-right">
+        <select id="company-select" class="select-company" aria-label="Company"></select>
+        <select id="unit-select" class="select-unit" aria-label="Display unit" title="Display unit">
+          <option value="1">Rp</option><option value="1000">Rp ribu</option><option value="1000000">Rp juta</option>
+        </select>
+        <div class="user-chip" id="user-chip"></div>
+        <button class="btn btn-ghost btn-sm" id="logout-btn">Sign out</button>
+      </div>
+    </header>
+    <main id="view" class="view" tabindex="-1"></main>
+  </div>
+</div>
+<div id="modal-root"></div>
+<div id="toast-root" class="toasts"></div>
+<div id="tooltip" class="chart-tip hidden"></div>
+<script type="module" src="js/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+# macOS / editor
+.DS_Store
+.vscode/
+
+# Python
+__pycache__/
+*.pyc
+
+# SQLite runtime files (the database itself, data/catatan.db, is committed)
+*.db-wal
+*.db-shm
+*.db-journal
+
+# attachments and other local runtime output
+data/attachments/
