@@ -9,12 +9,12 @@ Requirements: **Python 3.9+** only. There are no third-party packages, no Node a
 ```bash
 python3 server/app.py                # http://127.0.0.1:8080
 python3 server/app.py --port 9000    # different port
-python3 server/app.py --dev          # development mode: sign in with a username only, empty password
+python3 server/app.py --dev          # development mode: login skipped (runs as admin); on Windows: double-click dev.cmd
 python3 server/seed.py --reset       # rebuild the demo database
 python3 -m unittest discover -s tests -v   # API test suite (uses a temporary DB)
 ```
 
-Development mode (`--dev` or `CATATAN_DEV=1`) lets any active user sign in with an empty password; a typed password is still checked. The server refuses to start in this mode on a non-loopback host, and each such sign-in is recorded in the audit trail as `LOGIN_DEV`. Do not use it in production.
+Development mode (`--dev` or `CATATAN_DEV=1`) skips the login screen: a request without a session runs as `admin` (or the user named in `CATATAN_DEV_USER`). Signing in still works, so you can switch roles; any active user signs in with the username alone (the password is ignored). The server refuses to start in this mode on a non-loopback host, and each such sign-in is recorded in the audit trail as `LOGIN_DEV`. Do not use it in production.
 
 On first start, the server creates `data/catatan.db` (SQLite) with demo data.
 
@@ -44,7 +44,7 @@ On first start, the server creates `data/catatan.db` (SQLite) with demo data.
 |---|---|
 | Dashboard | 9 KPIs with YoY change and a sparkline, 10 charts, filters (year, month range, branch, presets). Every KPI and chart point drills down to statements, ledger or journals. It also has MoM and YoY tables, the top cost drivers, and export to Excel or PDF. |
 | Master Data Perusahaan | Company profile: one **Edit** button opens every field, then Save / Cancel. **Status perusahaan**: Induk Perusahaan, Entitas Anak Langsung, Entitas Anak Tidak Langsung (held through a direct subsidiary) or Entitas Asosiasi (with its investor); subsidiaries are consolidated, associates are not. Required fields cannot be emptied; the functional currency and go-live date change only before the first journal. **Delete Profil Perusahaan** archives the company (books and audit trail kept; refused while it owns other companies, has pending journals, or is the last one). Add / Edit / Delete for branches, cost centers and currencies; records in use cannot be deleted. All admin-only and audited. |
-| Chart of Accounts | Account hierarchy, category, type, normal balance, FS and cash-flow mapping, fiscal treatment, related-party flag, opening balance. Category and normal balance lock once an account is used. |
+| Chart of Accounts | Account hierarchy, category, type, normal balance, FS and cash-flow mapping, fiscal treatment, related-party flag. Opening balances are entered on the Trial Balance page (From = go-live date). Category and normal balance lock once an account is used. |
 | Transactions | GJ, CR, CD, SJ, PJ, BK, AR, AP, FA, IV, PY, TX and AJ, with quick templates that apply the configured tax rates. The sales, purchase and stock templates take item lines (item, quantity, price), and cost of sales comes from the server at moving-average cost. Each line has a subledger cell: customer or supplier plus the invoice it settles, or item and quantity. The flow is Draft → Submitted → Posted or Rejected, with void and reversal. It covers attachments, Excel/CSV import and voucher printing. |
 | General Ledger and Trial Balance | Running balances, account range, branch and cost-center filters, drill-down to the journal, a balance check |
 | Receivables & Payables | Customer and supplier master (terms, credit limit, NPWP, related-party link). AR and AP aging (current, 1–30, 31–60, 61–90, >90 days), DSO and DPO, and partner statements with open items. A receipt or payment can be matched to a specific invoice. Each subledger is reconciled to its GL control account. |

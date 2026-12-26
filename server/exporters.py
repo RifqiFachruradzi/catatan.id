@@ -89,6 +89,8 @@ def _cell(ref, v, style):
         return f'<c r="{ref}" s="{style}"/>' if style else ''
     if isinstance(v, bool):
         v = 'Yes' if v else 'No'
+    if isinstance(v, dict) and v.get('f'):          # formula, worked out by Excel when the file is opened
+        return f'<c r="{ref}" s="{style}"><f>{_x(v["f"].lstrip("="))}</f></c>'
     if isinstance(v, (int, float)):
         return f'<c r="{ref}" s="{style}"><v>{v}</v></c>'
     return f'<c r="{ref}" s="{style}" t="inlineStr"><is><t xml:space="preserve">{_x(v)}</t></is></c>'
@@ -113,7 +115,7 @@ def _sheet_xml(s):
         parts = []
         for i, v in enumerate(cells):
             t = cols[i].get('type', 'text') if i < len(cols) else 'text'
-            if t == 'money' and isinstance(v, (int, float)):
+            if t == 'money' and (isinstance(v, (int, float)) or isinstance(v, dict)):
                 style = 9 if st == 'total' else 3 if st in ('bold', 'section', 'subtotal') else 2
             elif t == 'pct' and isinstance(v, (int, float)):
                 style = 6

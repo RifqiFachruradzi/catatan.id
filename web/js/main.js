@@ -2,7 +2,7 @@ import { reset, state, api, $, esc, h, on, errToast, setCrumbs, toast } from './
 import * as dashboard from './views/dashboard.js';
 import * as master from './views/master.js';
 import * as coa from './views/coa.js';
-import * as opening from './views/opening.js';
+import * as trialBalance from './views/opening.js';   // Trial Balance + opening balances
 import * as journals from './views/journals.js';
 import * as ledger from './views/ledger.js';
 import * as statements from './views/statements.js';
@@ -14,9 +14,11 @@ import * as consolidation from './views/consolidation.js';
 import * as reportsView from './views/reports.js';
 import * as settings from './views/settings.js';
 import * as arap from './views/arap.js';
+import * as adjust from './views/adjust.js';
 import * as assetsView from './views/assets.js';
 import * as inventoryView from './views/inventory.js';
 import * as purchasingView from './views/purchasing.js';
+import * as psakView from './views/psak.js';
 
 const NAV = [
   { group: 'Overview' },
@@ -24,15 +26,21 @@ const NAV = [
   { group: 'Setup' },
   { path: 'master', label: 'Master Data Perusahaan', ico: '▤', view: master },
   { path: 'coa', label: 'Chart of Accounts', ico: '☰', view: coa },
-  { path: 'opening', label: 'Opening Balances', ico: '⊟', view: opening },
   { group: 'Accounting' },
   { path: 'journals', label: 'Transactions', ico: '⇄', view: journals, badge: true },
   { path: 'ledger', label: 'General Ledger', ico: '▦', view: ledger, sub: 'gl' },
-  { path: 'tb', label: 'Trial Balance', ico: '⚖', view: ledger, sub: 'tb' },
-  { path: 'arap', label: 'Receivables & Payables', ico: '⇆', view: arap },
+  { path: 'tb', label: 'Trial Balance', ico: '⚖', view: trialBalance },
+  { path: 'ar', label: 'Account Receivable', ico: '⇲', view: { render: arap.renderAR } },
+  { path: 'ap', label: 'Account Payable', ico: '⇱', view: { render: arap.renderAP } },
   { path: 'purchasing', label: 'Purchasing', ico: '⊞', view: purchasingView },
   { path: 'inventory', label: 'Inventory', ico: '▧', view: inventoryView },
   { path: 'assets', label: 'Fixed Assets', ico: '▣', view: assetsView },
+  { path: 'ecl', label: 'PSAK 71 · Piutang Usaha', ico: '◌', view: { render: psakView.renderECL } },
+  { path: 'leases', label: 'PSAK 73 · Sewa', ico: '⌂', view: { render: psakView.renderLeases } },
+  { path: 'investments', label: 'Investasi Anak / Asosiasi', ico: '◈', view: { render: psakView.renderInvestments } },
+  { group: 'Adjustment & Eliminasi' },
+  { path: 'adjustment', label: 'Adjustment', ico: '±', view: { render: adjust.renderAdjustment } },
+  { path: 'elimination', label: 'Eliminasi', ico: '⊖', view: { render: adjust.renderElimination } },
   { group: 'Reporting' },
   { path: 'fs', label: 'Financial Statements', ico: '▥', view: statements },
   { path: 'calk', label: 'Notes to FS (CaLK)', ico: '✎', view: calk },
@@ -69,6 +77,15 @@ async function route() {
   const hash = location.hash.replace(/^#\//, '') || 'dashboard';
   const [pathPart] = hash.split('?');
   const parts = pathPart.split('/');
+  if (parts[0] === 'opening') { location.replace('#/tb'); return; }   // Opening Balances merged into Trial Balance
+  if (parts[0] === 'arap') {   // Receivables & Payables split into Account Receivable / Account Payable
+    const q = new URLSearchParams(location.hash.split('?')[1] || '');
+    const p = (state.lookups?.partners || []).find((x) => String(x.id) === q.get('partner'));
+    const ap = q.get('tab') === 'ap' || (q.get('tab') === 'statement' && p?.kind === 'SUPPLIER');
+    if (q.get('tab') === 'ar' || q.get('tab') === 'ap') q.delete('tab');
+    location.replace(`#/${ap ? 'ap' : 'ar'}${q.toString() ? `?${q}` : ''}`);
+    return;
+  }
   const item = NAV.find((n) => n.path === parts[0]) || NAV[1];
   highlightNav();
   $('#sidebar').classList.remove('open');

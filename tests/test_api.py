@@ -8,6 +8,7 @@ import http.cookiejar
 import json
 import os
 import socket
+import re
 import subprocess
 import sys
 import tempfile
@@ -98,6 +99,17 @@ class ApiTest(unittest.TestCase):
         self.assertTrue(ok, bad)
         st, bs = self.acc.req('GET', '/api/c/1/balance-sheet?as_of=2026-11-30')
         self.assertTrue(bs['balanced'])
+        # fixed presentation layout: every line in order (even zero), section totals = sum of their lines
+        sec = {s['key']: s for s in bs['sections']}
+        self.assertEqual([l['label'] for l in sec['CA']['lines']][:3], ['Kas dan Setara Kas', 'Piutang Usaha', 'Piutang Lain-lain'])
+        self.assertEqual(sec['NCL']['lines'][0]['label'], 'Pinjaman Bank - Jangka Panjang')
+        eq = [l['key'] for l in sec['EQ']['lines']]
+        self.assertLess(eq.index('retained_earnings'), eq.index('equity_parent'))
+        self.assertLess(eq.index('equity_parent'), eq.index('kepentingan_non_pengendali'))
+        self.assertNotIn('current_profit', eq)
+        for s in bs['sections']:
+            self.assertEqual(sum(l['amount'] for l in s['lines'] if not l.get('subtotal')), s['total'], s['key'])
+        self.assertEqual(sum(s['total'] for s in bs['sections'] if s['key'] in ('CA', 'NCA')), bs['totals']['assets'])
         st, tb = self.acc.req('GET', '/api/c/1/trial-balance?from=2026-01-01&to=2026-11-30')
         self.assertEqual(tb['totals']['debit'], tb['totals']['credit'])
         self.assertEqual(tb['totals']['ending'], 0)
@@ -209,9 +221,9 @@ class ApiTest(unittest.TestCase):
     def test_10_coa_integrity(self):
         st, _ = self.acc.req('PUT', f"/api/c/1/accounts/{self.ids['6-2007']}", {'category': 'ASSET', 'fs_line': 'prepaid', 'normal_balance': 'D'})
         self.assertEqual(st, 409)  # used account: category locked
-        st, _ = self.acc.req('POST', '/api/c/1/accounts', {'code': '6-2099', 'name': 'Beban Lain', 'category': 'OPEX', 'fs_line': 'cash'})
+        st, _ = self.acc.req('POST', '/api/c/1/accounts', {'code': '600-200-000-2099', 'name': 'Beban Lain', 'category': 'OPEX', 'fs_line': 'cash'})
         self.assertEqual(st, 400)  # IS account mapped to BS line
-        st, r = self.acc.req('POST', '/api/c/1/accounts', {'code': '6-2099', 'name': 'Beban Pelatihan', 'category': 'OPEX', 'fs_line': 'opex_ga',
+        st, r = self.acc.req('POST', '/api/c/1/accounts', {'code': '600-200-000-2099', 'name': 'Beban Pelatihan', 'category': 'OPEX', 'fs_line': 'opex_ga',
                                                           'parent_id': self.ids['6-2000']})
         self.assertEqual(st, 200)
 
@@ -737,8 +749,10 @@ class ApiTest(unittest.TestCase):
                     time.sleep(0.1)
             d = Client(base)
             self.assertEqual(d.req('GET', '/api/config')[1], {'dev_mode': True})
+            st, me = Client(base).req('GET', '/api/me')                                  # no session: runs as admin
+            self.assertEqual((st, me['user']['username']), (200, 'admin'))
             self.assertEqual(d.req('POST', '/api/login', {'username': 'nobody', 'password': ''})[0], 401)
-            self.assertEqual(d.req('POST', '/api/login', {'username': 'admin', 'password': 'wrong'})[0], 401)
+            self.assertEqual(d.req('POST', '/api/login', {'username': 'admin', 'password': 'wrong'})[0], 200)  # password ignored
             self.assertEqual(d.req('POST', '/api/login', {'username': 'admin', 'password': ''})[0], 200)
             st, me = d.req('GET', '/api/me')
             self.assertEqual((st, me['user']['username']), (200, 'admin'))
@@ -746,7 +760,7 @@ class ApiTest(unittest.TestCase):
             db = sqlite3.connect(os.path.join(self.tmp, 'test.db'))
             n = db.execute("SELECT COUNT(*) FROM audit_log WHERE action='LOGIN_DEV'").fetchone()[0]
             db.close()
-            self.assertEqual(n, 1)
+            self.assertEqual(n, 2)
         finally:
             p.terminate()
             p.wait()
@@ -809,7 +823,7 @@ class ApiTest(unittest.TestCase):
     def test_36_account_delete(self):
         st, lk = self.acc.req('GET', '/api/c/1/lookups')
         opex = next(f['key'] for f in lk['fs_lines'] if f['statement'] == 'IS')
-        body = {'code': '6-9991', 'name': 'Akun uji hapus', 'category': 'OPEX', 'fs_line': opex, 'cf_line': 'OPERATING'}
+        body = {'code': '600-900-000-9991', 'name': 'Akun uji hapus', 'category': 'OPEX', 'fs_line': opex, 'cf_line': 'OPERATING'}
         st, r = self.acc.req('POST', '/api/c/1/accounts', body)
         self.assertEqual(st, 200, r)
         new_id = r['id']
@@ -828,7 +842,7 @@ class ApiTest(unittest.TestCase):
         db.execute("UPDATE accounts SET opening_balance=0 WHERE id=?", (new_id,)); db.commit(); db.close()
         self.assertEqual(self.acc.req('DELETE', f'/api/c/1/accounts/{new_id}')[0], 200)
         st, lk = self.acc.req('GET', '/api/c/1/lookups')
-        self.assertNotIn('6-9991', [a['code'] for a in lk['accounts']])
+        self.assertNotIn('600-900-000-9991', [a['code'] for a in lk['accounts']])
         # an account with journal lines is kept (audit trail)
         st, r = self.acc.req('DELETE', f"/api/c/1/accounts/{self.ids['1-1101']}")
         self.assertEqual(st, 409)
@@ -836,10 +850,565 @@ class ApiTest(unittest.TestCase):
         self.assertIn('Inactive', r['error'])
         self.assertEqual(self.acc.req('DELETE', '/api/c/1/accounts/999999')[0], 404)
 
+    def test_37_parent_groups(self):
+        st, lk = self.admin.req('GET', '/api/c/1/lookups')
+        self.assertIn('Aset Tidak Lancar', [g['name'] for g in lk['parent_groups']])
+        base = {'name': 'Kas Kecil Cabang', 'category': 'ASSET', 'fs_line': 'cash', 'cf_line': 'CASH'}
+        self.assertEqual(self.admin.req('POST', '/api/c/1/accounts', {**base, 'code': '100-100-100-1191', 'parent_id': 'grp:XX'})[0], 400)
+        self.assertEqual(self.admin.req('POST', '/api/c/1/accounts', {**base, 'code': '100-100-100-1191', 'parent_id': 'grp:CL'})[0], 400)  # wrong category
+        st, r = self.admin.req('POST', '/api/c/1/accounts', {**base, 'code': '100-100-100-1191', 'parent_id': 'grp:CA'})
+        self.assertEqual(st, 200, r)
+        accts = {a['code']: a for a in self.admin.req('GET', '/api/c/1/accounts')[1]['accounts']}
+        self.assertEqual(accts['100-100-100-1191']['parent_id'], accts['100-100-000-0000']['id'])    # group header created
+        self.assertEqual(accts['100-100-000-0000']['parent_id'], accts['100-000-000-0000']['id'])    # under its root
+        st, r2 = self.admin.req('POST', '/api/c/1/accounts', {**base, 'code': '100-100-100-1193', 'parent_id': 'grp:CA'})
+        self.assertEqual(st, 200, r2)
+        accts = {a['code']: a for a in self.admin.req('GET', '/api/c/1/accounts')[1]['accounts']}
+        self.assertEqual(accts['100-100-100-1193']['parent_id'], accts['100-100-000-0000']['id'])    # existing header reused
+        self.assertEqual(self.admin.req('DELETE', f"/api/c/1/accounts/{r2['id']}")[0], 200)
+        self.assertEqual(self.admin.req('DELETE', f"/api/c/1/accounts/{r['id']}")[0], 200)
+
+    def test_38_account_code_format(self):
+        base = {'name': 'Kas Tes', 'category': 'ASSET', 'fs_line': 'cash', 'cf_line': 'CASH', 'parent_id': 'grp:CA'}
+        for bad in ('1-1234', 'A10-000-000-0001', '110-000-000-001', '110-000-000-00011', '110.000.000.0001'):
+            self.assertEqual(self.admin.req('POST', '/api/c/1/accounts', {**base, 'code': bad})[0], 400, bad)
+        st, r = self.admin.req('POST', '/api/c/1/accounts', {**base, 'code': '1001001001192'})        # digits only
+        self.assertEqual(st, 200, r)
+        accts = {a['id']: a['code'] for a in self.admin.req('GET', '/api/c/1/accounts')[1]['accounts']}
+        self.assertEqual(accts[r['id']], '100-100-100-1192')                                            # dashes added
+        self.assertEqual(self.admin.req('DELETE', f"/api/c/1/accounts/{r['id']}")[0], 200)
+
+    def test_39_header_none_mappings(self):
+        body = {'code': '100-300-000-0000', 'name': 'Header Uji', 'category': 'ASSET', 'is_header': True,
+                'cf_line': 'NONE', 'fiscal_treatment': 'NONE', 'parent_id': 'grp:NCA'}
+        st, r = self.admin.req('POST', '/api/c/1/accounts', body)
+        self.assertEqual(st, 200, r)
+        accts = {a['code']: a for a in self.admin.req('GET', '/api/c/1/accounts')[1]['accounts']}
+        self.assertEqual((accts['100-300-000-0000']['cf_line'], accts['100-300-000-0000']['fiscal_treatment']), ('NONE', 'NONE'))
+        self.assertEqual(accts['100-200-000-0000']['fiscal_treatment'], 'NONE')                       # auto-created group header
+        self.assertEqual(self.admin.req('POST', '/api/c/1/accounts', {**body, 'code': '100-300-000-0001', 'fiscal_treatment': 'XX'})[0], 400)
+        self.assertEqual(self.admin.req('DELETE', f"/api/c/1/accounts/{r['id']}")[0], 200)
+
+    def test_40_kelompok_field(self):
+        body = {'code': '100-100-100-1194', 'name': 'Kas Uji', 'category': 'ASSET', 'fs_line': 'cash', 'cf_line': 'CASH',
+                'kelompok': '  Kas dan Setara Kas  '}
+        st, r = self.admin.req('POST', '/api/c/1/accounts', body)
+        self.assertEqual(st, 200, r)
+        get = lambda: next(a for a in self.admin.req('GET', '/api/c/1/accounts')[1]['accounts'] if a['id'] == r['id'])
+        self.assertEqual(get()['kelompok'], 'Kas dan Setara Kas')                                       # stored, trimmed
+        self.assertEqual(self.admin.req('PUT', f"/api/c/1/accounts/{r['id']}", {'name': 'Kas Uji 2'})[0], 200)
+        self.assertEqual(get()['kelompok'], 'Kas dan Setara Kas')                                       # kept when not sent
+        self.assertEqual(self.admin.req('PUT', f"/api/c/1/accounts/{r['id']}", {'kelompok': ''})[0], 200)
+        self.assertIsNone(get()['kelompok'])                                                            # can be cleared
+        self.assertEqual(self.admin.req('PUT', f"/api/c/1/accounts/{r['id']}", {'sub_akun': ' Bank '})[0], 200)
+        self.assertEqual(get()['sub_akun'], 'Bank')                                                     # Sub Akun stored, trimmed
+        self.assertEqual(self.admin.req('PUT', f"/api/c/1/accounts/{r['id']}", {'account_no': ' 123-456-7890 '})[0], 200)
+        self.assertEqual(get()['account_no'], '123-456-7890')                                          # No. rekening stored
+        self.assertEqual(self.admin.req('DELETE', f"/api/c/1/accounts/{r['id']}")[0], 200)
+
+    def test_41_parent_same_group(self):
+        # An Other Expenses account may sit under the Beban Usaha group; an asset may not.
+        body = {'code': '600-100-100-0091', 'name': 'Beban Lain Uji', 'category': 'OTHER_EXPENSE', 'fs_line': 'other_expense',
+                'cf_line': 'OPERATING', 'parent_id': 'grp:OPEX'}
+        st, r = self.admin.req('POST', '/api/c/1/accounts', body)
+        self.assertEqual(st, 200, r)
+        st, e = self.admin.req('POST', '/api/c/1/accounts', {**body, 'code': '600-100-100-0092', 'category': 'ASSET', 'fs_line': 'cash'})
+        self.assertEqual(st, 400)
+        self.assertIn('Group Akun', e['error'])
+        self.assertEqual(self.admin.req('DELETE', f"/api/c/1/accounts/{r['id']}")[0], 200)
+
+    def test_43_trial_balance_follows_coa(self):
+        # The Trial Balance reads the Chart of Accounts live: a new account, a rename and an opening balance show at once.
+        golive = self.admin.req('GET', '/api/c/1/lookups')[1]['company']['go_live_date']
+        tb = lambda: {a['code']: a for a in self.admin.req('GET', f'/api/c/1/trial-balance?from={golive}&to=2099-12-31')[1]['accounts']}
+        body = {'code': '100-100-100-1195', 'name': 'Kas TB Uji', 'category': 'ASSET', 'fs_line': 'cash', 'cf_line': 'CASH', 'parent_id': 'grp:CA'}
+        st, r = self.admin.req('POST', '/api/c/1/accounts', body)
+        self.assertEqual(st, 200, r)
+        row = tb()['100-100-100-1195']
+        self.assertEqual((row['name'], row['opening'], row['is_header']), ('Kas TB Uji', 0, 0))          # new account listed
+        self.assertEqual(self.admin.req('PUT', f"/api/c/1/accounts/{r['id']}", {'name': 'Kas TB Uji 2'})[0], 200)
+        self.assertEqual(tb()['100-100-100-1195']['name'], 'Kas TB Uji 2')                                # rename shows
+        accts = self.admin.req('GET', '/api/c/1/accounts')[1]
+        t = tb()
+        for a in accts['accounts']:                                                                     # stored opening = TB opening
+            if not a['is_header'] and a['opening_balance']:
+                self.assertEqual(t[a['code']]['opening'], a['opening_balance'] * (1 if a['normal_balance'] == 'D' else -1), a['code'])
+        if not accts.get('opening_locked'):
+            before = tb()['100-100-000-0000']['opening']
+            self.assertEqual(self.admin.req('PUT', f"/api/c/1/accounts/{r['id']}", {'opening_balance': '1250000'})[0], 200)
+            t = tb()
+            self.assertEqual(t['100-100-100-1195']['opening'], 125000000)                                # opening balance shows
+            self.assertEqual(t['100-100-000-0000']['opening'], before + 125000000)                      # and rolls up to Aset Lancar
+            self.assertEqual(self.admin.req('PUT', f"/api/c/1/accounts/{r['id']}", {'opening_balance': '0'})[0], 200)
+        self.assertEqual(self.admin.req('DELETE', f"/api/c/1/accounts/{r['id']}")[0], 200)
+        self.assertNotIn('100-100-100-1195', tb())                                                       # deleted → gone
+
+    def test_44_standard_coa_for_every_company(self):
+        # One COA for all companies: server/coa_standard.csv goes into any company that has no accounts yet.
+        import importlib, tempfile
+        sys.path.insert(0, os.path.join(ROOT, 'server'))
+        db = importlib.import_module('db')
+        rows_ = db.load_standard_coa()
+        codes = [r['code'] for r in rows_]
+        self.assertEqual(len(codes), len(set(codes)))                                                   # unique numbers
+        self.assertTrue(all(re.fullmatch(r'\d{3}-\d{3}-\d{3}-\d{4}', c) for c in codes))              # 000-000-000-0000
+        seen = set()
+        for r in rows_:
+            self.assertTrue(not r['parent_code'] or r['parent_code'] in seen, r['code'])                # parent listed first
+            seen.add(r['code'])
+            if r['is_header'] != '1':
+                self.assertTrue(r['fs_line'], r['code'])                                                # every account mapped
+        with tempfile.TemporaryDirectory() as d:
+            conn = db.connect(os.path.join(d, 't.db'))
+            db.init_schema(conn)
+            with db.Tx(conn):
+                db.sync_fs_lines(conn)
+                fs = {k for (k,) in conn.execute("SELECT key FROM fs_lines")}
+                self.assertTrue({r['fs_line'] for r in rows_ if r['fs_line']} <= fs)                   # mapping keys exist
+                for code in ('A', 'B'):
+                    conn.execute("INSERT INTO companies(code, name) VALUES (?, ?)", (code, f'PT {code}'))
+                done = db.install_coa_for_empty_companies(conn)
+                self.assertEqual(sorted(done.values()), [len(rows_), len(rows_)])                       # both companies, full COA
+                self.assertEqual(db.install_coa_for_empty_companies(conn), {})                          # only empty companies
+                self.assertEqual(db.install_standard_coa(conn, 1), 0)                                   # re-run adds nothing
+                kas = conn.execute("SELECT a.name, a.sub_akun, p.code FROM accounts a JOIN accounts p ON p.id=a.parent_id "
+                                   "WHERE a.company_id=2 AND a.code='100-100-010-0001'").fetchone()
+                self.assertEqual(tuple(kas), ('Kas - Rupiah', 'Kas', '100-100-010-0000'))              # under Kas dan Setara Kas
+            conn.close()
+
+    def test_45_opening_balance_upload_from_excel(self):
+        # Trial Balance → Upload Excel: the file is read into per-account amounts (nothing saved), Sumber = Excel on save.
+        import base64, importlib
+        sys.path.insert(0, os.path.join(ROOT, 'server'))
+        ex = importlib.import_module('exporters')
+        app = importlib.import_module('app')
+        self.assertEqual([app.parse_amount(v) for v in ('1.500.000', '1.500.000,50', '1,500,000.50', 'Rp 2.000', '(750)', '-1.000', '', 1250.5, 3)],
+                         [150000000, 150000050, 150000050, 200000, -75000, -100000, 0, 125050, 300])
+        st, tpl = self.admin.req('GET', '/api/c/1/opening/import-template', raw=True)
+        self.assertEqual(st, 200)
+        sheet = ex.read_table('t.xlsx', tpl)
+        self.assertEqual(sheet[0][:7], ['Chart of Account', 'Akun', 'Sub Akun', 'Normal Balance', 'Business Area', 'Segment', 'Saldo Awal (Rp)'])
+        accts = [a for a in self.admin.req('GET', '/api/c/1/accounts')[1]['accounts'] if not a['is_header'] and (a['currency'] or 'IDR') == 'IDR']
+        d = next(a for a in accts if a['normal_balance'] == 'D')
+        c = next(a for a in accts if a['normal_balance'] == 'C')
+        hdr = next(a for a in self.admin.req('GET', '/api/c/1/accounts')[1]['accounts'] if a['is_header'])
+        up = lambda sheet_: self.admin.req('POST', '/api/c/1/opening/import', {'filename': 'ob.xlsx', 'data': base64.b64encode(
+            ex.build_xlsx([{'name': 'S', 'title': 'Saldo awal', 'columns': [{'label': h} for h in sheet_[0]], 'rows': sheet_[1:]}])).decode()})
+        st, r = up([['Chart of Account', 'Saldo Awal (Rp)'], [d['code'], '1.500.000'], [c['code'], 250000], ['', '']])
+        self.assertEqual(st, 200, r)
+        self.assertEqual(r['errors'], [])
+        self.assertEqual({x['code']: x['opening_balance'] for x in r['rows']}, {d['code']: 150000000, c['code']: 25000000})
+        st, r = up([['COA', 'Debit (Rp)', 'Kredit (Rp)'], [d['code'], 0, 1000], [c['code'], 0, 1000]])       # debit/kredit columns
+        self.assertEqual({x['code']: x['opening_balance'] for x in r['rows']}, {d['code']: -100000, c['code']: 100000})
+        st, r = up([['Chart of Account', 'Saldo Awal'], ['999-999-999-9999', 1], [d['code'], 'abc'], [hdr['code'], 5], [c['code'], 1], [c['code'], 2]])
+        self.assertEqual([e['row'] for e in r['errors']], [3, 4, 5, 7])                                  # unknown, bad number, header, twice
+        self.assertEqual(up([['Nama', 'Nilai'], ['x', 1]])[0], 400)                                       # no usable columns
+        self.assertEqual(self.viewer.req('POST', '/api/c/1/opening/import', {'filename': 'x.csv', 'data': ''})[0], 403)
+        lk = self.admin.req('GET', '/api/c/1/accounts')[1]
+        if not lk.get('opening_locked'):
+            self.assertEqual(self.admin.req('PUT', f"/api/c/1/accounts/{d['id']}", {'opening_balance': '1500000', 'opening_source': 'EXCEL',
+                                                                                  'opening_source_ref': 'ob.xlsx'})[0], 200)
+            a = next(x for x in self.admin.req('GET', '/api/c/1/accounts')[1]['accounts'] if x['id'] == d['id'])
+            self.assertEqual(a['opening_source'], 'EXCEL')
+            self.assertTrue(a['opening_source_ref'].startswith('ob.xlsx'))
+            self.admin.req('PUT', f"/api/c/1/accounts/{d['id']}", {'opening_balance': str(d['opening_balance'] / 100)})
+
+    def test_46_branch_business_area_and_segment(self):
+        # Master Data Perusahaan: a branch carries its Business Area (BA) and Segment, e.g. JKT · 1100 · Head Office - DKI Jakarta · Rental.
+        st, r = self.admin.req('POST', '/api/c/1/branches', {'code': 'jkt9', 'name': 'Head Office - DKI Jakarta', 'business_area': '1100', 'segment': 'Rental'})
+        self.assertEqual(st, 200, r)
+        get = lambda: next(x for x in self.admin.req('GET', '/api/c/1/lookups')[1]['branches'] if x['id'] == r['id'])
+        self.assertEqual((get()['code'], get()['business_area'], get()['name'], get()['segment']), ('JKT9', '1100', 'Head Office - DKI Jakarta', 'Rental'))
+        self.assertEqual(self.admin.req('PUT', f"/api/c/1/branches/{r['id']}", {'segment': 'Juru Mudi'})[0], 200)
+        self.assertEqual((get()['business_area'], get()['segment']), ('1100', 'Juru Mudi'))                 # BA kept, segment changed
+        self.assertEqual(self.admin.req('PUT', f"/api/c/1/branches/{r['id']}", {'business_area': '', 'name': 'HO'})[0], 200)
+        self.assertEqual((get()['business_area'], get()['name'], get()['segment']), (None, 'HO', 'Juru Mudi'))
+        self.assertEqual(self.viewer.req('POST', '/api/c/1/branches', {'code': 'X1', 'name': 'x'})[0], 403)
+        self.assertEqual(self.admin.req('DELETE', f"/api/c/1/branches/{r['id']}")[0], 200)
+        self.assertEqual(self.admin.req('POST', '/api/c/1/business_areas', {'code': 'A', 'name': 'a'})[0], 404)   # no separate lists
+
+    def test_47_trial_balance_by_business_area_and_segment(self):
+        # Trial Balance / General Ledger filter on Business Area and Segment = the journals of every branch that carries them.
+        brs = self.admin.req('GET', '/api/c/1/lookups')[1]['branches']
+        b1, b2 = brs[0], brs[1]
+        for b, ba, seg in ((b1, '1100', 'Rental'), (b2, '1200', 'Rental')):
+            self.assertEqual(self.admin.req('PUT', f"/api/c/1/branches/{b['id']}", {'business_area': ba, 'segment': seg})[0], 200)
+        try:
+            tb = lambda qs: {a['code']: (a['debit'], a['credit']) for a in self.admin.req('GET', f'/api/c/1/trial-balance?from=2025-01-01&to=2099-12-31&{qs}')[1]['accounts']}
+            one_, two, both = tb(f"branch={b1['id']}"), tb(f"branch={b2['id']}"), tb('seg=Rental')
+            self.assertEqual(tb('ba=1100'), one_)                                                           # BA 1100 = branch 1
+            self.assertEqual(both, {k: (one_[k][0] + two[k][0], one_[k][1] + two[k][1]) for k in one_})     # segment = both branches
+            self.assertTrue(any(d or c for d, c in both.values()))
+            self.assertEqual(tb('ba=1100&seg=Rental'), one_)                                                # both filters together
+            self.assertFalse(any(d or c for d, c in tb('seg=Logistik').values()))                          # no branch -> nothing
+            r = self.admin.req('GET', '/api/c/1/trial-balance?from=2025-01-01&to=2099-12-31&ba=1100')[1]
+            self.assertTrue(r['filtered'])
+            full = self.admin.req('GET', '/api/c/1/trial-balance?from=2025-01-01&to=2099-12-31')[1]
+            ar = full['areas']
+            self.assertTrue(any(len(v) > 1 for v in ar.values()))                                          # some accounts split
+            for a in full['accounts']:                                                                      # split rows add up
+                if not a['is_header'] and (a['debit'] or a['credit']):
+                    self.assertEqual((sum(x['debit'] for x in ar.get(a['code'], [])), sum(x['credit'] for x in ar.get(a['code'], []))),
+                                     (a['debit'] - a['adj_debit'], a['credit'] - a['adj_credit']), a['code'])   # splits = transactions without Adjustment
+            self.assertTrue({('1100', 'Rental'), ('1200', 'Rental')} >= {(x['business_area'], x['segment']) for v in ar.values() for x in v} - {(None, None)})
+            seg = self.admin.req('GET', '/api/c/1/trial-balance?from=2025-01-01&to=2099-12-31&ba=1100')[1]['areas']
+            self.assertEqual({x['business_area'] for v in seg.values() for x in v}, {'1100'})              # follows the filter
+            gl = lambda qs: sum(a['debit'] for a in self.admin.req('GET', f'/api/c/1/ledger?from=2025-01-01&to=2099-12-31&{qs}')[1]['accounts'])
+            self.assertEqual(gl('ba=1100'), gl(f"branch={b1['id']}"))                                       # General Ledger too
+        finally:
+            for b in (b1, b2):
+                self.admin.req('PUT', f"/api/c/1/branches/{b['id']}", {'business_area': b.get('business_area') or '', 'segment': b.get('segment') or ''})
+
+    def test_48_adjustment_and_elimination(self):
+        # Adjustment (AJ) = company level, in its own books; Eliminasi (EL, scope CONSOL) = consolidation level only.
+        import sqlite3
+        db = sqlite3.connect(os.path.join(self.tmp, 'test.db'))   # test_32 archives ALI: bring the group back for this test
+        was = db.execute("SELECT is_active FROM companies WHERE id=2").fetchone()[0]
+        db.execute("UPDATE companies SET is_active=1 WHERE id=2"); db.commit()
+        self.addCleanup(lambda: (db.execute("UPDATE companies SET is_active=? WHERE id=2", (was,)), db.commit(), db.close()))
+        tb = lambda: {a['code']: (a['debit'], a['credit']) for a in self.acc.req('GET', '/api/c/1/trial-balance?from=2026-01-01&to=2026-12-31')[1]['accounts']}
+        cons = lambda: self.acc.req('GET', '/api/consolidation?as_of=2026-12-31')[1]
+        line = lambda c, key: next((r for r in c['sheet'] if r['key'] == key), {'elimination': 0, 'consolidated': 0})
+        # adjustment: posted AJ shows in the company's trial balance
+        st, r = self.journal(journal_type='AJ', description='Adjustment uji', submit=True)
+        self.assertEqual(st, 200, r)
+        before = tb()['6-2007']
+        self.assertEqual(self.appr.req('POST', f"/api/c/1/journals/{r['id']}/approve", {})[0], 200)
+        self.assertEqual(tb()['6-2007'][0] - before[0], 150000000)
+        self.assertIn(r['id'], [j['id'] for j in self.acc.req('GET', '/api/c/1/journals?type=AJ&status=ALL')[1]['items']])
+        # elimination rules
+        g = self.acc.req('GET', '/api/consolidation/group')[1]
+        self.assertEqual(g.get('parent_id'), 1, g)
+        el = lambda cid=1, **kw: self.acc.req('POST', f'/api/c/{cid}/journals', {'date': '2026-12-05', 'journal_type': 'EL', 'description': 'Eliminasi uji',
+            'scope': 'CONSOL', 'lines': [{'account_id': self.ids['4-1002'], 'debit': 1000000}, {'account_id': self.ids['2-1102'], 'credit': 1000000}], **kw})
+        self.assertEqual(el(scope='ENTITY')[0], 400)                                                  # EL only at consolidation level
+        self.assertEqual(self.journal(scope='CONSOL')[0], 400)                                        # consolidation level only for EL
+        self.assertEqual(el(cid=2)[0], 400)                                                           # kept by the group parent
+        c0, tb0 = cons(), tb()
+        st, r = el(submit=True)
+        self.assertEqual(st, 200, r)
+        self.assertEqual(self.appr.req('POST', f"/api/c/1/journals/{r['id']}/approve", {})[0], 200)
+        c1 = cons()
+        self.assertEqual(tb(), tb0)                                                                   # company books untouched
+        t = {a['code']: a for a in self.acc.req('GET', '/api/c/1/trial-balance?from=2026-01-01&to=2026-12-31')[1]['accounts']}
+        self.assertEqual((t['4-1002']['el_debit'], t['2-1102']['el_credit']), (100000000, 100000000))   # Eliminasi columns
+        self.assertEqual(t['2-1102']['ending_el'] - t['2-1102']['ending'], -100000000)
+        self.assertGreaterEqual(t['6-2007']['adj_debit'], 150000000)                                     # Adjustment columns
+        self.assertNotIn(r['id'], [j['id'] for j in self.acc.req('GET', '/api/c/1/journals?status=ALL&size=500')[1]['items']])
+        self.assertIn(r['id'], [j['id'] for j in self.acc.req('GET', '/api/c/1/journals?scope=CONSOL&status=ALL')[1]['items']])
+        self.assertEqual(line(c1, 'revenue')['consolidated'] - line(c0, 'revenue')['consolidated'], -100000000)   # revenue down
+        self.assertEqual(line(c1, 'ap_related')['consolidated'] - line(c0, 'ap_related')['consolidated'], 100000000)  # liability up
+        self.assertEqual(line(c1, 'current_profit')['consolidated'] - line(c0, 'current_profit')['consolidated'], -100000000)
+        self.assertTrue(c1['balanced'])
+        self.assertTrue(any(e.get('manual') and e['journal_id'] == r['id'] for e in c1['eliminations']))
+        self.assertEqual(self.acc.req('GET', '/api/consolidation?as_of=2025-12-31')[1]['eliminations'],
+                         [e for e in self.acc.req('GET', '/api/consolidation?as_of=2025-12-31')[1]['eliminations'] if not e.get('manual')])  # other year: not used
+        # reversal is an elimination too and cancels the effect once posted
+        st, rv = self.acc.req('POST', f"/api/c/1/journals/{r['id']}/reverse", {'date': '2026-12-06'})
+        self.assertEqual(st, 200, rv)
+        self.assertEqual(self.acc.req('POST', f"/api/c/1/journals/{rv['id']}/submit", {})[0], 200)
+        self.assertEqual(self.appr.req('POST', f"/api/c/1/journals/{rv['id']}/approve", {})[0], 200)
+        c2 = cons()
+        self.assertEqual(line(c2, 'revenue')['consolidated'], line(c0, 'revenue')['consolidated'])
+        self.assertTrue(c2['balanced'])
+
+    def test_42_fs_lines_from_csv(self):
+        st, lk = self.admin.req('GET', '/api/c/1/lookups')
+        fs = {f['key']: f for f in lk['fs_lines']}
+        active = [f for f in lk['fs_lines'] if f['is_active']]
+        self.assertEqual(len(active), 139)
+        self.assertEqual(fs['goodwill'], {**fs['goodwill'], 'statement': 'BS', 'section': 'NCA', 'is_active': 1})
+        self.assertEqual(fs['cash']['label'], 'Kas dan Setara Kas')                                     # key kept
+        self.assertEqual(fs['opex_ga']['is_active'], 0)                                                # old line kept, hidden
+        body = {'code': '100-200-200-0091', 'name': 'Goodwill Uji', 'category': 'ASSET', 'fs_line': 'goodwill', 'cf_line': 'INVESTING'}
+        st, r = self.admin.req('POST', '/api/c/1/accounts', body)
+        self.assertEqual(st, 200, r)
+        self.assertEqual(self.admin.req('DELETE', f"/api/c/1/accounts/{r['id']}")[0], 200)
+
     def test_99_still_reconciles(self):
         ok, bad = self.validation_ok()
         self.assertTrue(ok, bad)
 
+
+    def test_49_balance_sheet_vs_trial_balance(self):
+        url = '/api/c/1/balance-sheet?as_of=2026-11-30'
+        st, bs = self.acc.req('GET', url)
+        self.assertTrue(bs['tb_check']['ok'], bs['tb_check'])
+        self.assertEqual([r['label'] for r in bs['tb_check']['rows']], ['Total Aset', 'Total Liabilitas', 'Total Ekuitas'])
+        import sqlite3  # a balance on a header account is in the TB but not in the BS: the check must report it
+        db = sqlite3.connect(os.path.join(self.tmp, 'test.db'))
+        aid, ob = db.execute("SELECT id, opening_balance FROM accounts WHERE company_id=1 AND code='1-1000'").fetchone()
+        db.execute("UPDATE accounts SET opening_balance=opening_balance+12345 WHERE id=?", (aid,))
+        db.commit()
+        self.addCleanup(lambda: (db.execute("UPDATE accounts SET opening_balance=? WHERE id=?", (ob, aid)), db.commit(), db.close()))
+        st, bs = self.acc.req('GET', url)
+        rc = bs['tb_check']
+        self.assertFalse(rc['ok'])
+        self.assertEqual([m['code'] for m in rc['missing']], ['1-1000'])
+        self.assertIn('header', rc['missing'][0]['reason'])
+        self.assertEqual(next(r for r in rc['rows'] if r['key'] == 'assets')['diff'], -12345)
+
+    def test_50_income_statement_psak118_layout(self):
+        st, d = self.acc.req('GET', '/api/c/1/income-statement?from=2026-01-01&to=2026-11-30')
+        self.assertEqual(st, 200)
+        self.assertTrue(d['layout_ok'])
+        labels = [r['label'] for r in d['layout'] if r['kind'] != 'heading']
+        for a, b in [('PENDAPATAN', 'LABA (RUGI) BRUTO'), ('LABA (RUGI) BRUTO', 'LABA (RUGI) OPERASI'),
+                     ('LABA (RUGI) OPERASI', 'LABA (RUGI) SEBELUM PENDANAAN DAN PAJAK PENGHASILAN'),
+                     ('Beban Keuangan', 'LABA (RUGI) SEBELUM BEBAN PAJAK'), ('BEBAN PAJAK', 'LABA (RUGI) TAHUN BERJALAN')]:
+            self.assertLess(labels.index(a), labels.index(b))
+        rows = {r['key']: r for r in d['layout'] if r.get('key')}
+        self.assertEqual(rows['rev']['values']['amount'], d['summary']['revenue'])
+        self.assertEqual(rows['cogs']['values']['amount'], -d['summary']['cogs'])
+        self.assertIn('6-1001', [a['code'] for a in rows['selling']['accounts']])
+        # every line equals the sum of its accounts; the last row is the profit that goes to equity
+        for r in d['layout']:
+            if r['kind'] == 'line':
+                self.assertEqual(sum(a['values']['amount'] for a in r['accounts']), r['values']['amount'], r['key'])
+        st, bs = self.acc.req('GET', '/api/c/1/balance-sheet?as_of=2026-11-30')
+        re = next(l for s in bs['sections'] if s['key'] == 'EQ' for l in s['lines'] if l['key'] == 'retained_earnings')
+        cy = next(a for a in re['accounts'] if a.get('computed') and 'tahun berjalan' in a['name'])
+        self.assertEqual(cy['amount'], rows['total_ci_after_nci']['values']['amount'])
+        # EBIT = profit before financing and income taxes; EBITDA = EBIT + D&A (the depreciation account 6-2004)
+        self.assertEqual(rows['ebit']['values']['amount'], rows['pbfit']['values']['amount'])
+        self.assertIn('6-2004', [a['code'] for a in rows['da']['accounts']])
+        self.assertGreater(rows['da']['values']['amount'], 0)
+        self.assertEqual(rows['ebitda']['values']['amount'], rows['ebit']['values']['amount'] + rows['da']['values']['amount'])
+        st, m = self.acc.req('GET', '/api/c/1/income-statement?mode=monthly&year=2026')
+        self.assertEqual(st, 200, m)
+        self.assertEqual(len(m['layout'][-1]['months']), 12)
+
+    def approve(self, jid):
+        st, j = self.acc.req('GET', f'/api/c/1/journals/{jid}')
+        if j['status'] == 'DRAFT':
+            self.acc.req('POST', f'/api/c/1/journals/{jid}/submit', {})
+        st, r = self.appr.req('POST', f'/api/c/1/journals/{jid}/approve', {})
+        self.assertEqual(st, 200, r)
+
+    def test_51_psak71_expected_credit_loss(self):
+        st, d = self.acc.req('GET', '/api/c/1/ecl?as_of=2026-12-31')
+        self.assertEqual(st, 200, d)
+        self.assertTrue(d['ready'], d['accounts'])
+        self.assertEqual([a['code'] for a in d['accounts']['receivables']], ['1-1201'])
+        self.assertEqual(d['accounts']['allowance']['code'], '1-1202')
+        self.assertEqual(d['accounts']['expense']['code'], '6-2013')
+        self.assertEqual(d['reconciliation']['difference'], 0, d['reconciliation'])   # aged items = GL balance
+        self.assertEqual(sum(m['ecl'] for m in d['matrix']), d['required'])
+        # 10% forward-looking on top of the rates, then book the adjustment
+        cfg = d['config']
+        st, r = self.acc.req('PUT', '/api/c/1/ecl/config', {**cfg, 'forward_pct': 10})
+        self.assertEqual(st, 200, r)
+        st, d2 = self.acc.req('GET', '/api/c/1/ecl?as_of=2026-12-31')
+        self.assertGreaterEqual(d2['required'], d['required'])
+        self.assertTrue(d2['adjustment'])
+        st, r = self.acc.req('POST', '/api/c/1/ecl/run', {'as_of': '2026-12-31'})
+        self.assertEqual(st, 200, r)
+        st, d3 = self.acc.req('GET', '/api/c/1/ecl?as_of=2026-12-31')
+        self.assertEqual(d3['adjustment'], 0)                          # pending journal counts: no double booking
+        st, r2 = self.acc.req('POST', '/api/c/1/ecl/run', {'as_of': '2026-12-31'})
+        self.assertEqual(st, 409)
+        self.approve(r['journal_id'])
+        st, d4 = self.acc.req('GET', '/api/c/1/ecl?as_of=2026-12-31')
+        self.assertEqual(d4['allowance_posted'], d2['required'])
+        self.assertEqual(d4['adjustment'], 0)
+
+    def test_52_psak73_lease(self):
+        i = self.ids
+        body = {'code': 'L-01', 'name': 'Sewa gudang', 'lessor': 'PT Gudang', 'start_date': '2026-12-01', 'term_months': 12,
+                'payment': 1000000, 'frequency': 1, 'timing': 'ADVANCE', 'rate': 12, 'rou_account_id': i['1-1501'],
+                'depr_account_id': i['6-2004'], 'liability_account_id': i['2-1401'], 'interest_account_id': i['8-1001'],
+                'payment_account_id': i['1-1102'], 'recognize': True}
+        st, r = self.acc.req('POST', '/api/c/1/leases', body)
+        self.assertEqual(st, 200, r)
+        rm = 1.12 ** (1 / 12) - 1
+        self.assertEqual(r['pv'], round(sum(100000000 / (1 + rm) ** t for t in range(12))))
+        st, d = self.acc.req('GET', f"/api/c/1/leases/{r['id']}")
+        m = d['schedule']['months']
+        self.assertEqual(len(m), 12)
+        self.assertEqual(m[-1]['closing'], 0)
+        self.assertEqual(sum(x['depreciation'] for x in m), r['rou'])
+        self.assertEqual(sum(x['payment'] for x in m), 12 * 100000000)
+        self.assertEqual(sum(x['interest'] for x in m), 12 * 100000000 - r['pv'])
+        st, p = self.acc.req('GET', '/api/c/1/lease-run?year=2026&month=12')
+        self.assertEqual([x['ym'] for x in p['items']], ['2026-12'])
+        st, run = self.acc.req('POST', '/api/c/1/lease-run', {'year': 2026, 'month': 12})
+        self.assertEqual(st, 200, run)
+        st, again = self.acc.req('POST', '/api/c/1/lease-run', {'year': 2026, 'month': 12})
+        self.assertEqual(st, 409)
+        st, reg = self.acc.req('GET', '/api/c/1/leases?as_of=2026-12-31')
+        x = next(l for l in reg['leases'] if l['code'] == 'L-01')
+        self.assertEqual(x['booked_through'], '2026-12')
+        self.assertEqual(x['liability'], m[0]['closing'])
+        self.assertEqual(x['current'] + x['non_current'], x['liability'])
+        st, r2 = self.acc.req('DELETE', f"/api/c/1/leases/{r['id']}")
+        self.assertEqual(st, 409)        # has journals
+
+    def test_53_investment_equity_method(self):
+        i = self.ids
+        st, r = self.acc.req('POST', '/api/c/1/investments', {
+            'code': 'INV-ALI', 'investee_name': 'PT Arunika Logistik Indonesia', 'investee_company_id': 2,
+            'relation': 'ASSOCIATE', 'method': 'COST', 'ownership': 30, 'acquisition_date': '2026-01-01', 'cost': 5000000,
+            'investment_account_id': i['1-2201'], 'income_account_id': i['7-1003']})
+        self.assertEqual(st, 400)        # associates use the equity method
+        st, r = self.acc.req('POST', '/api/c/1/investments', {
+            'code': 'INV-ALI', 'investee_name': 'PT Arunika Logistik Indonesia', 'investee_company_id': 2,
+            'relation': 'ASSOCIATE', 'method': 'EQUITY', 'ownership': 30, 'acquisition_date': '2026-01-01', 'cost': 5000000,
+            'investment_account_id': i['1-2201'], 'income_account_id': i['7-1003']})
+        self.assertEqual(st, 200, r)
+        iid = r['id']
+        st, p = self.acc.req('GET', f'/api/c/1/investments/{iid}/investee-profit?from=2026-01-01&to=2026-11-30')
+        self.assertIsNotNone(p['profit'])
+        self.assertEqual(p['share'], round(p['profit'] * 30 / 100))
+        st, mv = self.acc.req('POST', f'/api/c/1/investments/{iid}/moves', {
+            'kind': 'PROFIT', 'date': '2026-12-31', 'period_from': '2026-01-01', 'period_to': '2026-11-30'})
+        self.assertEqual(st, 200, mv)
+        self.assertEqual(mv['amount'], p['share'])
+        st, dv = self.acc.req('POST', f'/api/c/1/investments/{iid}/moves', {
+            'kind': 'DIVIDEND', 'date': '2026-12-31', 'amount': 1000000, 'account_id': i['1-1102']})
+        self.assertEqual(st, 200, dv)
+        self.assertEqual(dv['amount'], -100000000)
+        st, reg = self.acc.req('GET', '/api/c/1/investments?as_of=2026-12-31')
+        x = next(v for v in reg['investments'] if v['code'] == 'INV-ALI')
+        self.assertEqual(x['carrying'], 500000000 + p['share'] - 100000000)
+        self.assertEqual(x['pending'], p['share'] - 100000000)   # journals not posted yet
+        self.approve(mv['journal_id'])
+        self.approve(dv['journal_id'])
+        st, reg = self.acc.req('GET', '/api/c/1/investments?as_of=2026-12-31')
+        self.assertEqual(next(v for v in reg['investments'] if v['code'] == 'INV-ALI')['pending'], 0)
+
+    def test_54_psak71_excel_upload(self):
+        import base64 as b64
+        st, lk = self.acc.req('GET', '/api/c/1/lookups')
+        cust = next(p for p in lk['partners'] if p['kind'] != 'SUPPLIER')
+        csv_text = ("Kode Pelanggan,Nama Pelanggan,No. Invoice,Tanggal Invoice,Jatuh Tempo,Sisa Piutang (Rp)\n"
+                    f"{cust['code']},{cust['name']},INV-1,2026-12-15,2027-01-14,1000000\n"          # not yet due
+                    "X9,PT Luar,INV-2,01/10/2026,31/10/2026,2.000.000\n"                           # 61 days overdue
+                    "X9,PT Luar,INV-3,2025-01-01,,500000\n"                                       # due = date + terms: > 365
+                    "X9,PT Luar,ADV,2026-12-01,,-300000\n")                                       # advance
+        body = {'as_of': '2026-12-31', 'filename': 'ar.csv', 'data': b64.b64encode(csv_text.encode()).decode()}
+        st, r = self.acc.req('POST', '/api/c/1/ecl/upload', body)
+        self.assertEqual(st, 200, r)
+        self.assertEqual(r['rows'], 4)
+        self.assertEqual(r['matched_customers'], 1)
+        st, d = self.acc.req('GET', '/api/c/1/ecl?as_of=2026-12-31')
+        self.assertEqual(d['source'], 'UPLOAD')
+        m = {x['key']: x['gross'] for x in d['matrix']}
+        self.assertEqual((m['current'], m['d90'], m['over365']), (100000000, 200000000, 50000000))
+        self.assertEqual(d['gross'], 350000000)
+        self.assertEqual(d['advance'], 30000000)
+        st, g = self.acc.req('GET', '/api/c/1/ecl?as_of=2026-12-31&source=gl')
+        self.assertEqual(g['source'], 'GL')
+        # a bad row rejects the whole file and keeps the earlier upload
+        bad = "Tanggal Invoice,Sisa Piutang (Rp)\n2026-12-01,abc\n32/13/2026,100\n"
+        st, e = self.acc.req('POST', '/api/c/1/ecl/upload', {'as_of': '2026-12-31', 'filename': 'bad.csv',
+                                                            'data': b64.b64encode(bad.encode()).decode()})
+        self.assertEqual(st, 400)
+        self.assertEqual(len(e['details']), 2)
+        st, d = self.acc.req('GET', '/api/c/1/ecl?as_of=2026-12-31')
+        self.assertEqual(d['upload']['n'], 4)
+        st, _ = self.acc.req('DELETE', '/api/c/1/ecl/upload', {'as_of': '2026-12-31'})
+        self.assertEqual(st, 200)
+        st, d = self.acc.req('GET', '/api/c/1/ecl?as_of=2026-12-31')
+        self.assertEqual(d['source'], 'GL')
+        self.assertIsNone(d['upload'])
+        st, raw = self.acc.req('GET', '/api/c/1/ecl/upload-template', raw=True)
+        self.assertTrue(raw.startswith(b'PK'))
+        self.assertEqual(st, 200)
+
+    def test_55_opening_balance_per_business_area_and_segment(self):
+        # Upload Saldo Awal: the same account may appear on several rows with a different Business Area / Segment.
+        import base64, importlib
+        sys.path.insert(0, os.path.join(ROOT, 'server'))
+        ex = importlib.import_module('exporters')
+        brs = self.admin.req('GET', '/api/c/1/lookups')[1]['branches']
+        b1, b2 = brs[0], brs[1]
+        for b, ba, seg in ((b1, '1100', 'Rental'), (b2, '1200', 'Logistik')):
+            self.assertEqual(self.admin.req('PUT', f"/api/c/1/branches/{b['id']}", {'business_area': ba, 'segment': seg})[0], 200)
+        lk = self.admin.req('GET', '/api/c/1/accounts')[1]
+        if lk.get('opening_locked'):
+            self.skipTest('opening balances locked')
+        accts = [a for a in lk['accounts'] if not a['is_header'] and (a['currency'] or 'IDR') == 'IDR' and a['normal_balance'] == 'D']
+        a = accts[0]
+        up = lambda rows_: self.admin.req('POST', '/api/c/1/opening/import', {'filename': 'ob.xlsx', 'data': base64.b64encode(
+            ex.build_xlsx([{'name': 'S', 'columns': [{'label': h} for h in rows_[0]], 'rows': rows_[1:]}])).decode()})
+        head = ['Chart of Account', 'Business Area', 'Segment', 'Saldo Awal (Rp)']
+        st, r = up([head, [a['code'], '1100', 'rental', '1.000.000'], [a['code'], '1200', 'Logistik', 250000], [a['code'], '', '', 50000]])
+        self.assertEqual(st, 200, r)
+        self.assertEqual(r['errors'], [])
+        x = r['rows'][0]
+        self.assertEqual((len(r['rows']), x['opening_balance']), (1, 130000000))
+        self.assertEqual([(y['business_area'], y['segment'], y['amount']) for y in x['areas']],
+                         [('1100', 'Rental', 100000000), ('1200', 'Logistik', 25000000), ('', '', 5000000)])
+        st, r2 = up([head, [a['code'], '1100', 'Rental', 1], [a['code'], '1100', 'Rental', 2], [a['code'], '9999', '', 3], [a['code'], '', 'Kuliner', 4]])
+        self.assertEqual([e['row'] for e in r2['errors']], [3, 4, 5])                                   # twice, unknown BA, unknown segment
+        old = a['opening_balance']
+        try:
+            body = {'opening_balance': '1300000', 'opening_source': 'EXCEL', 'opening_source_ref': 'ob.xlsx',
+                    'opening_areas': [dict(y, amount=str(y['amount'] / 100)) for y in x['areas']]}
+            self.assertEqual(self.admin.req('PUT', f"/api/c/1/accounts/{a['id']}", body)[0], 200)
+            bad = dict(body, opening_balance='1')
+            self.assertEqual(self.admin.req('PUT', f"/api/c/1/accounts/{a['id']}", bad)[0], 400)        # split must add up
+            go = lk['accounts'] and self.admin.req('GET', '/api/c/1/lookups')[1]['company']['go_live_date']
+            tb = lambda qs='': self.admin.req('GET', f'/api/c/1/trial-balance?from={go}&to={go}{qs}')[1]
+            full = tb()
+            row = next(y for y in full['accounts'] if y['id'] == a['id'])
+            self.assertEqual(row['opening'], 130000000)
+            ar = {(y['business_area'], y['segment']): y['opening'] for y in full['areas'][a['code']]}
+            self.assertEqual(ar, {('1100', 'Rental'): 100000000, ('1200', 'Logistik'): 25000000, (None, None): 5000000})
+            only = next(y for y in tb('&ba=1100')['accounts'] if y['id'] == a['id'])
+            self.assertEqual(only['opening'], 100000000)                                                # BA filter: that BA's opening
+            self.assertEqual(next(y for y in tb('&seg=Logistik')['accounts'] if y['id'] == a['id'])['opening'], 25000000)
+            # a manual change of the total keeps the split and puts the difference on the row without BA / Segment
+            self.assertEqual(self.admin.req('PUT', f"/api/c/1/accounts/{a['id']}", {'opening_balance': '1400000'})[0], 200)
+            ar = {(y['business_area'], y['segment']): y['opening'] for y in tb()['areas'][a['code']]}
+            self.assertEqual(ar[(None, None)], 15000000)
+            self.assertEqual(sum(ar.values()), 140000000)
+        finally:
+            self.admin.req('PUT', f"/api/c/1/accounts/{a['id']}", {'opening_balance': str(old / 100), 'opening_areas': [
+                {'business_area': '', 'segment': '', 'amount': str(old / 100)}]})
+            for b in (b1, b2):
+                self.admin.req('PUT', f"/api/c/1/branches/{b['id']}", {'business_area': '', 'segment': ''})
+        st, r = self.admin.req('GET', '/api/c/1/opening/import-template', raw=True)
+        self.assertEqual(st, 200)
+
+    def test_56_trial_balance_upload_check(self):
+        # Upload Trial Balance: Saldo Awal + Debit + Kredit (+ Saldo Akhir). Saldo Awal fills the opening; Debit / Kredit are
+        # only checked (nothing booked); Mutasi = Debit - Kredit on the normal side; a Saldo Akhir that does not add up warns.
+        import base64, importlib
+        sys.path.insert(0, os.path.join(ROOT, 'server'))
+        ex = importlib.import_module('exporters')
+        st, tpl = self.admin.req('GET', '/api/c/1/opening/import-template', raw=True)
+        self.assertEqual(ex.read_table('t.xlsx', tpl)[0][6:11], ['Saldo Awal (Rp)', 'Debit (Rp)', 'Kredit (Rp)', 'Mutasi (Rp)', 'Saldo Akhir (Rp)'])
+        self.assertIn(b'<f>IF(D2=&quot;Kredit&quot;,I2-H2,H2-I2)</f>', __import__('zipfile').ZipFile(__import__('io').BytesIO(tpl)).read('xl/worksheets/sheet1.xml'))
+        al = self.admin.req('GET', '/api/c/1/accounts')[1]['accounts']
+        accts = [a for a in al if not a['is_header'] and (a['currency'] or 'IDR') == 'IDR']
+        d = next(a for a in accts if a['normal_balance'] == 'D')
+        c = next(a for a in accts if a['normal_balance'] == 'C')
+        hdr = next(a for a in al if a['is_header'])
+        n_jr = self.admin.req('GET', '/api/c/1/journals')[1]['total']
+        up = lambda rows_: self.admin.req('POST', '/api/c/1/opening/import', {'filename': 'tb.xlsx', 'data': base64.b64encode(
+            ex.build_xlsx([{'name': 'S', 'columns': [{'label': h} for h in rows_[0]], 'rows': rows_[1:]}])).decode()})
+        st, r = up([['Chart of Account', 'Saldo Awal (Rp)', 'Debit (Rp)', 'Kredit (Rp)', 'Mutasi (Rp)', 'Saldo Akhir (Rp)'],
+                    [hdr['code'], 999, 999, 0, '', 999],                                   # header row of a TB: not read
+                    [d['code'], 1000, 300, 100, '', 1200],                                 # 1000 + 200 = 1200 ✓
+                    [c['code'], 500, 100, 400, '', 700],                                   # 500 + (400-100) = 800 ≠ 700 → warning
+                    [accts[2]['code'], '', 50, 0, '', '']])                                # no Saldo Awal: opening untouched, still checked
+        self.assertEqual(st, 200, r)
+        self.assertEqual((r['mode'], r['errors']), ('tb', []))
+        self.assertEqual({x['code']: x['opening_balance'] for x in r['rows']}, {d['code']: 100000, c['code']: 50000})
+        chk = {x['code']: x for x in r['check']}
+        self.assertNotIn(hdr['code'], chk)
+        self.assertEqual((chk[d['code']]['debit'], chk[d['code']]['credit'], chk[d['code']]['mutation'], chk[d['code']]['closing']),
+                         (30000, 10000, 20000, 120000))
+        self.assertEqual((chk[c['code']]['mutation'], chk[c['code']]['closing']), (30000, 70000))   # closing as in the file
+        self.assertTrue(chk[c['code']]['closing_given'])
+        sg2 = 1 if accts[2]['normal_balance'] == 'D' else -1
+        self.assertEqual((chk[accts[2]['code']]['closing'], chk[accts[2]['code']]['closing_given']), (sg2 * 5000, False))
+        self.assertEqual([w['row'] for w in r['warnings']], [4])
+        self.assertIn('800', r['warnings'][0]['error'])
+        self.assertEqual(self.admin.req('GET', '/api/c/1/journals')[1]['total'], n_jr)   # nothing booked
+        st, r = up([['COA', 'Debit (Rp)', 'Kredit (Rp)'], [d['code'], 0, 1000]])         # no Saldo Awal column: opening as before
+        self.assertEqual((r['mode'], r['rows'][0]['opening_balance'], r['check']), ('opening', -100000, []))
 
 if __name__ == '__main__':
     unittest.main()

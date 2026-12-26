@@ -424,3 +424,79 @@ table.t.dense td.sticky-act, table.t.dense th.sticky-act { position: sticky; rig
 table.t.dense td.sticky-act { background: var(--panel); z-index: 1; box-shadow: -8px 0 8px -8px rgba(0,0,0,.6); }
 table.t.dense th.sticky-act { z-index: 4; }
 table.t.dense tbody tr:hover td.sticky-act { background: #152340; }
+
+/* COA: BS / IS check columns */
+.t th.ctr, .t td.ctr { text-align: center; }
+.tick { color: var(--good); font-weight: 700; }
+
+/* COA: two-line column titles in normal case (Huruf Besar di Awal Kata), kept from wrapping further when resized */
+#coa-t thead th { text-transform: none; letter-spacing: 0; font-size: 12px; line-height: 1.3; vertical-align: middle; white-space: nowrap; text-align: center; }
+
+/* COA form: BS / IS choice */
+.stmt-pick { display: flex; flex-direction: column; gap: 5px; font-size: 12px; color: var(--text-2); font-weight: 500; }
+.stmt-pick .stmt-opts { display: flex; gap: 12px; align-items: center; min-height: 34px; }
+.stmt-pick .stmt-opts label { color: var(--text); font-size: 13px; cursor: pointer; white-space: nowrap; gap: 6px; }
+
+/* COA: cap free-text columns so the table fits; full text in the cell tooltip */
+#coa-t td.small { max-width: 140px; }
+#coa-t thead th { padding-left: 8px; padding-right: 8px; }
+#coa-t td { padding-left: 8px; padding-right: 8px; }
+
+/* COA: collapsible tree toggle in the Akun column */
+.tree-tog { background: none; border: 0; color: var(--gold); cursor: pointer; padding: 0 6px 0 0; font: inherit; font-size: 12px; width: 18px; text-align: left; }
+.tree-tog:hover { color: var(--gold-2); }
+.tree-tog.none { color: var(--text-3); cursor: default; display: inline-block; }
+
+/* Opening balances: cap the Sub Akun column so the amounts stay in view; full text in the tooltip */
+#ob-t td.small { max-width: 120px; }
+
+/* Opening balances: same header style as the Chart of Account table */
+#ob-t thead th { text-transform: none; letter-spacing: 0; font-size: 12px; line-height: 1.3; vertical-align: middle; white-space: nowrap; text-align: center; }
+
+/* Opening balances: computed columns shown as read-only boxes like the Saldo Awal input */
+#ob-t input.ob-box { cursor: default; color: var(--text); }
+#ob-t input.ob-box:focus { border-color: var(--line-2); box-shadow: none; }
+#ob-t input.num { width: 112px; }
+#ob-t thead th, #ob-t td { padding-left: 6px; padding-right: 6px; }
+#ob-t td.ob-name { padding-left: var(--ind); }
+#ob-t.flat td.ob-name { padding-left: 6px; }
+#ob-t td.ob-name a { color: inherit; text-decoration: none; }
+#ob-t td.ob-name a:hover { color: var(--blue); text-decoration: underline; }
+
+/* Long account names (e.g. the OCI lines) are cut with an ellipsis; the full name is in the tooltip */
+#coa-t td.coa-name { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ob-t td.ob-name { max-width: 170px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#ob-t tr.ob-split td { padding-top: 2px; padding-bottom: 2px; font-size: 12px; color: var(--text-2); }
+#ob-t tr.ob-split input.ob-box { height: 26px; font-size: 12px; color: var(--text-2); }
+#ob-t tfoot th { font-size: 12px; padding-left: 4px; padding-right: 4px; }
+#ob-t td.num { padding-left: 3px; padding-right: 3px; }
+#ob-t tfoot th.ob-diff-bad { color: var(--crit-text); }
+.ob-issues { margin: 6px 0 0 18px; padding: 0; }
+.ob-issues li { margin: 2px 0; }
+/* Trial Balance: wide worksheet (Adjustment / Eliminasi columns) — Chart of Account and Akun stay in view while scrolling sideways */
+#ob-t thead th:nth-child(1), #ob-t tbody td:nth-child(1) { position: sticky; left: 0; z-index: 1; background: var(--panel); }
+#ob-t thead th:nth-child(2), #ob-t tbody td:nth-child(2) { position: sticky; left: var(--c1w, 123px); z-index: 1; background: var(--panel); box-shadow: 1px 0 0 var(--line-2); }
+#ob-t thead th:nth-child(1), #ob-t thead th:nth-child(2) { z-index: 3; background: #14213b; }
+#ob-t tbody tr:hover td:nth-child(1), #ob-t tbody tr:hover td:nth-child(2) { background: #142440; }
+#ob-t thead th.ob-adj { color: var(--gold-2); }
+#ob-t thead th.ob-el { color: var(--blue); }
+table.t tr.subsection td { font-weight: 700; text-transform: uppercase; font-size: 12px; letter-spacing: .04em; padding-top: 12px; }
+
+/* Trial Balance upload check */
+#cmp-t th.ob-cmp-h { text-align: center; }
+#cmp-t .ob-cmp-sys { background: var(--panel-2, rgba(127,127,127,.06)); }
+#cmp-t td.ob-cmp-bad { color: var(--crit-text); font-weight: 600; }
+#cmp-t tfoot th { white-space: nowrap; }
+
+/* left-right scroll bar above wide tables (hScroll) */
+.hbar { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+.hbar[hidden] { display: none; }
+.hbar-btn { padding: 2px 9px; line-height: 1.2; }
+.hbar-track { flex: 1; overflow-x: auto; overflow-y: hidden; height: 16px; border-radius: 8px; background: var(--panel); border: 1px solid var(--line); }
+.hbar-fill { height: 1px; }
+.hbar-track::-webkit-scrollbar, .table-wrap::-webkit-scrollbar { height: 12px; width: 12px; }
+.hbar-track::-webkit-scrollbar-thumb, .table-wrap::-webkit-scrollbar-thumb { background: var(--line-2); border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
+.hbar-track::-webkit-scrollbar-thumb:hover, .table-wrap::-webkit-scrollbar-thumb:hover { background: var(--gold); background-clip: padding-box; }
+.table-wrap.hs-pan tbody { cursor: grab; }
+.table-wrap.hs-dragging, .table-wrap.hs-dragging tbody { cursor: grabbing; user-select: none; }
+.table-wrap::-webkit-scrollbar-corner, .hbar-track::-webkit-scrollbar-corner { background: transparent; }

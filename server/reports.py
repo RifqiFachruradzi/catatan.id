@@ -48,13 +48,23 @@ def is_values(book, date_from, date_to):
     return out
 
 
+DA_FS_LINES = {'depreciation', 'depreciation_aset_hak_guna', 'penyusutan_peralatan_gudang'}
+DA_WORDS = ('penyusutan', 'depresiasi', 'depreciation', 'amortisasi', 'amortization', 'amortisation')
+
+
+def is_da(a):
+    """Depreciation / amortisation expense account (added back for EBITDA)."""
+    name = (a['name'] or '').lower()
+    return (a['account_type'] == 'DEPRECIATION' or a['fs_line'] in DA_FS_LINES or any(w in name for w in DA_WORDS))
+
+
 def summarize_is(book, vals):
     s = {k: 0 for k, _, _ in IS_SECTIONS}
     dep = 0
     for code, v in vals.items():
         a = book.accounts[code]
         s[CAT_SECTION[a['category']]] += v
-        if a['account_type'] == 'DEPRECIATION':
+        if is_da(a) and a['category'] in ('COGS', 'OPEX'):
             dep += v
     gp = s['REV'] - s['COGS']
     op = gp - s['OPEX']
@@ -166,6 +176,254 @@ def balance_sheet(book, as_of, compare_to=None):
             'difference': ta - tl - eq['total']}
 
 
+# Presentation layout of the Balance Sheet: fixed lines in this order, shown even when zero.
+BS_LAYOUT = {
+    'CA': ('ASET LANCAR', 'Aset Lancar', [
+        ('cash', 'Kas dan Setara Kas'), ('ar', 'Piutang Usaha'), ('piutang_lain_lain', 'Piutang Lain-lain'),
+        ('pendapatan_yang_belum_ditagih', 'Pendapatan yang belum Ditagih'), ('inventory', 'Persediaan'),
+        ('investasi_pada_surat_berharga', 'Investasi pada Surat Berharga'),
+        ('prepaid', 'Biaya Dibayar Di Muka dan Uang Muka Lainnya'), ('prepaid_tax', 'Pajak Dibayar Di Muka')]),
+    'NCA': ('ASET TIDAK LANCAR', 'Aset Tidak Lancar', [
+        ('investasi_pada_entitas_asosiasi', 'Investasi pada Entitas Asosiasi'), ('goodwill', 'Goodwill'),
+        ('deposito_berjangka_yang_dibatasi_penggun', 'Deposito Berjangka yang Dibatasi Penggunaanya'),
+        ('estimasi_tagihan_pajak', 'Estimasi Tagihan Pajak'), ('deferred_tax_asset', 'Aset Pajak Tangguhan, neto'),
+        ('fixed_assets', 'Aset Tetap, neto'), ('aset_hak_guna_neto', 'Aset Hak Guna, neto'),
+        ('uang_muka_pembelian_aset_tetap', 'Uang Muka Pembelian Aset Tetap'),
+        ('aset_tak_berwujud_neto', 'Aset tak berwujud, neto'), ('aset_tidak_lancar_lainnya', 'Aset Tidak Lancar Lainnya')]),
+    'CL': ('LIABILITAS JANGKA PENDEK', 'Liabilitas Jangka Pendek', [
+        ('pinjaman_jangka_pendek', 'Pinjaman Jangka Pendek'), ('ap', 'Utang Usaha'), ('other_cl', 'Utang Lain-lain'),
+        ('utang_deviden', 'Utang Deviden'), ('pendapatan_diterima_di_muka', 'Pendapatan Diterima Di Muka'),
+        ('liabilitas_sewa_jangka_pendek', 'Liabilitas Sewa - Jangka Pendek'), ('accrued', 'Biaya Masih Harus Dibayar'),
+        ('tax_payable', 'Utang Pajak'), ('liabilitas_imbalan_kerja_jangka_pendek', 'Liabilitas Imbalan Kerja - Jangka Pendek'),
+        ('utang_leasing_jangka_pendek', 'Utang Leasing - Jangka Pendek'), ('st_loan', 'Pinjaman Bank - Jangka Pendek')]),
+    'NCL': ('LIABILITAS JANGKA PANJANG', 'Liabilitas Jangka Panjang', [
+        ('lt_loan', 'Pinjaman Bank - Jangka Panjang'), ('utang_leasing_jangka_panjang', 'Utang Leasing - Jangka Panjang'),
+        ('liabilitas_pajak_tangguhan_neto', 'Liabilitas Pajak Tangguhan, neto'),
+        ('liabilitas_sewa_jangka_panjang', 'Liabilitas Sewa - Jangka Panjang'),
+        ('employee_benefit', 'Liabilitas Imbalan Kerja - Jangka Panjang'), ('utang_obligasi', 'Utang Obligasi')]),
+    'EQ': ('EKUITAS', 'Ekuitas', [
+        ('share_capital', 'Modal saham'), ('apic', 'Tambahan Modal Disetor'),
+        ('komponen_ekuitas_lainnya', 'Komponen Ekuitas Lainnya'),
+        ('penghasilan_komprehensif_lainnya', 'Penghasilan Komprehensif Lainnya'), ('retained_earnings', 'Saldo Laba'),
+        ('equity_parent', 'Ekuitas yang dapat didistribusikan kepada pemilik Entitas Induk'),
+        ('kepentingan_non_pengendali', 'Kepentingan non-pengendali')]),
+}
+# Mapping lines that are not in the layout are presented inside the nearest layout line.
+BS_ROLLUP = {
+    'perlengkapan_gudang': 'inventory', 'peralatan_gudang': 'fixed_assets', 'penyusutan_peralatan_gudang': 'fixed_assets',
+    'provisi_neto': 'accrued', 'saham_treasuri': 'komponen_ekuitas_lainnya',
+    'pengukuran_kembali_atas_imbalan_kerja_ka': 'penghasilan_komprehensif_lainnya',
+    'pajak_penghasilan_terkait_pos_yang_tidak': 'penghasilan_komprehensif_lainnya',
+    'penyesuaian_lainnya_atas_pendapatan_komp': 'penghasilan_komprehensif_lainnya',
+    'current_profit': 'retained_earnings',
+}
+
+
+def bs_layout(bs, conn):
+    """Re-shape balance_sheet() output into the fixed presentation layout (BS_LAYOUT). Totals are unchanged:
+    lines are only regrouped. Lines outside the layout and BS_ROLLUP stay as their own line at the section end."""
+    fsl = _fs_lines(conn)
+    for sec in bs['sections']:
+        title, title_case, layout = BS_LAYOUT[sec['key']]
+        lines = {k: {'key': k, 'label': lbl, 'label_id': lbl, 'note_no': (fsl.get(k) or {}).get('note_no'),
+                     'amount': 0, 'compare': 0, 'accounts': []} for k, lbl in layout if k != 'equity_parent'}
+        extra = []
+        for l in sec['lines']:
+            tgt = lines.get(BS_ROLLUP.get(l['key'], l['key']))
+            if tgt is None:
+                extra.append(l)
+                continue
+            tgt['amount'] += l['amount']
+            tgt['compare'] += l['compare']
+            if l['key'] != tgt['key'] and not l['accounts']:  # computed line, e.g. current-year profit
+                tgt['accounts'].append({'code': '', 'name': 'Laba (rugi) tahun berjalan' if l['key'] == 'current_profit'
+                                        else l.get('label_id') or l['label'], 'amount': l['amount'],
+                                        'compare': l['compare'], 'computed': True})
+            else:
+                tgt['accounts'].extend(l['accounts'])
+        out = []
+        for k, lbl in layout:
+            if k == 'equity_parent':
+                out.extend(extra)
+                extra = []
+                out.append({'key': k, 'label': lbl, 'label_id': lbl, 'note_no': None, 'subtotal': True, 'accounts': [],
+                            'amount': sum(x['amount'] for x in out if not x.get('subtotal')),
+                            'compare': sum(x['compare'] for x in out if not x.get('subtotal'))})
+            else:
+                out.append(lines[k])
+        out.extend(extra)
+        sec['lines'] = out
+        sec['label'], sec['label_id'] = title, title_case
+    return bs
+
+
+def bs_reconcile(book, bs):
+    """Check the Balance Sheet against the Trial Balance (ending balance after adjustments) at both dates.
+
+    rows: Total Aset / Liabilitas / Ekuitas per BS vs per TB (by account category; equity includes the P&L).
+    missing: accounts with a balance in the TB that do not appear in any BS line (header with a balance,
+    no Financial Statement Mapping, or mapped to an Income Statement line)."""
+    shown = {a['code'] for s in bs['sections'] for l in s['lines'] for a in l['accounts'] if a.get('code')}
+    t = bs['totals']
+    rows_, missing = [], {}
+    for which, date, pre in (('current', bs['as_of'], ''), ('compare', bs['compare_to'], 'compare_')):
+        cum = book.cumulative(date)
+        tb = {'assets': 0, 'liabilities': 0, 'equity': 0}
+        for code, a in book.accounts.items():
+            v = cum.get(code, 0)
+            if not v:
+                continue
+            if a['category'] == 'ASSET':
+                tb['assets'] += v
+            elif a['category'] == 'LIABILITY':
+                tb['liabilities'] -= v
+            else:
+                tb['equity'] -= v
+            if a['category'] in BS_CATS and code in shown:
+                continue
+            if a['is_header']:
+                reason = 'Akun header punya saldo sendiri (saldo harus di sub akun)'
+            elif a['category'] in IS_CATS:
+                continue  # postable P&L accounts reach the BS through Saldo Laba
+            elif not a['fs_line']:
+                reason = 'Belum ada Financial Statement Mapping'
+            elif a['fs_statement'] != 'BS':
+                reason = 'Financial Statement Mapping ke baris Laba Rugi, bukan Neraca'
+            else:
+                reason = 'Tidak tampil di Balance Sheet'
+            m = missing.setdefault(code, {'code': code, 'name': a['name'], 'reason': reason, 'amount': 0, 'compare': 0})
+            m['amount' if which == 'current' else 'compare'] = v if a['category'] == 'ASSET' else -v
+        for key, label in (('assets', 'Total Aset'), ('liabilities', 'Total Liabilitas'), ('equity', 'Total Ekuitas')):
+            r = next((x for x in rows_ if x['key'] == key), None)
+            if r is None:
+                r = {'key': key, 'label': label}
+                rows_.append(r)
+            r[f'{pre}bs'], r[f'{pre}tb'] = t[f'{pre}{key}'], tb[key]
+            r[f'{pre}diff'] = t[f'{pre}{key}'] - tb[key]
+    ok = not missing and all(r['diff'] == 0 and r['compare_diff'] == 0 for r in rows_)
+    return {'ok': ok, 'rows': rows_, 'missing': list(missing.values())}
+
+
+# Presentation layout of the Profit & Loss statement (PSAK 118: operating / investing / financing / income tax
+# categories with the required subtotals). ('h', label) = category heading, ('l', key, label) = line,
+# ('s', key, label, [line keys]) = subtotal of those lines (amounts are signed: income +, expense -).
+IS_LAYOUT = [
+    ('h', 'KATEGORI OPERASI'),
+    ('l', 'rev', 'PENDAPATAN'),
+    ('l', 'cogs', 'BEBAN POKOK PENDAPATAN'),
+    ('s', 'gross_profit', 'LABA (RUGI) BRUTO', ['rev', 'cogs']),
+    ('l', 'selling', 'Beban Penjualan'),
+    ('l', 'gna', 'Beban Umum dan Administrasi'),
+    ('l', 'other_op', 'Pendapatan (Beban) Operasi Lainnya'),
+    ('l', 'disposal', 'Laba (Rugi) Pelepasan Aset Tetap'),
+    ('s', 'operating_profit', 'LABA (RUGI) OPERASI', ['rev', 'cogs', 'selling', 'gna', 'other_op', 'disposal']),
+    ('h', 'KATEGORI INVESTASI'),
+    ('l', 'associates', 'Bagian Laba (Rugi) dari entitas asosiasi'),
+    ('l', 'fin_income', 'Pendapatan Keuangan, neto'),
+    ('s', 'pbfit', 'LABA (RUGI) SEBELUM PENDANAAN DAN PAJAK PENGHASILAN',
+     ['rev', 'cogs', 'selling', 'gna', 'other_op', 'disposal', 'associates', 'fin_income']),
+    ('h', 'KATEGORI PENDANAAN'),
+    ('l', 'fin_cost', 'Beban Keuangan'),
+    ('s', 'pbt', 'LABA (RUGI) SEBELUM BEBAN PAJAK',
+     ['rev', 'cogs', 'selling', 'gna', 'other_op', 'disposal', 'associates', 'fin_income', 'fin_cost']),
+    ('h', 'KATEGORI PAJAK PENGHASILAN'),
+    ('l', 'tax', 'BEBAN PAJAK'),
+    ('s', 'profit', 'LABA (RUGI) TAHUN BERJALAN',
+     ['rev', 'cogs', 'selling', 'gna', 'other_op', 'disposal', 'associates', 'fin_income', 'fin_cost', 'tax']),
+    ('h', 'PENGHASILAN KOMPREHENSIF LAIN'),
+    ('l', 'oci', 'Penghasilan (kerugian) komprehensif lain, setelah pajak'),
+    ('s', 'total_ci', 'TOTAL PENGHASILAN KOMPREHENSIF TAHUN BERJALAN',
+     ['rev', 'cogs', 'selling', 'gna', 'other_op', 'disposal', 'associates', 'fin_income', 'fin_cost', 'tax', 'oci']),
+    ('l', 'nci', 'Minority Interest (Kepentingan Non-Pengendali)'),
+    ('s', 'total_ci_after_nci', 'TOTAL PENGHASILAN KOMPREHENSIF TAHUN BERJALAN SETELAH MINORITY INTEREST',
+     ['rev', 'cogs', 'selling', 'gna', 'other_op', 'disposal', 'associates', 'fin_income', 'fin_cost', 'tax', 'oci', 'nci']),
+]
+# COA header names (any ancestor of the account, nearest first) that place an account on a layout line
+IS_HEADER_LINE = {
+    'pendapatan': 'rev', 'beban pokok pendapatan': 'cogs', 'beban penjualan': 'selling',
+    'beban umum dan administrasi': 'gna', 'pendapatan (beban) operasi lainnya': 'other_op',
+    'laba (rugi) pelepasan aset tetap': 'disposal', 'bagian laba (rugi) dari entitas asosiasi': 'associates',
+    'pendapatan keuangan, neto': 'fin_income', 'beban keuangan': 'fin_cost', 'beban pajak penghasilan': 'tax',
+    'beban pajak': 'tax', 'penghasilan (kerugian) komprehensif lain, setelah pajak': 'oci',
+    'penghasilan komprehensif lain': 'oci', 'minority interest': 'nci', 'kepentingan non-pengendali': 'nci',
+    'beban usaha': 'gna', 'pendapatan lain-lain': 'other_op', 'beban lain-lain': 'other_op',
+}
+# without such a header: by Financial Statement Mapping, then by account category
+IS_FSLINE_LINE = {
+    'opex_selling': 'selling', 'finance_income_neto': 'fin_income', 'gain_on_disposal_of_fixed_assets': 'disposal',
+    'equity_in_net_earning_or_loss_of_subsidi': 'associates', 'interest_expense': 'fin_cost', 'minority_interest': 'nci',
+    'income_tax': 'tax', 'tangguhan': 'tax',
+}
+OPERATING_LINES = {'rev', 'cogs', 'selling', 'gna', 'other_op', 'disposal'}
+IS_CAT_LINE = {'REVENUE': 'rev', 'COGS': 'cogs', 'OPEX': 'gna', 'OTHER_INCOME': 'other_op', 'OTHER_EXPENSE': 'other_op',
+               'TAX_EXPENSE': 'tax'}
+
+
+def is_line_of(book):
+    """{account code: layout line key} for every P&L account of the book."""
+    by_id = {a['id']: a for a in book.accounts.values()}
+    out = {}
+    for code, a in book.accounts.items():
+        if a['category'] not in IS_CATS or a['is_header']:
+            continue
+        line, p, seen = None, by_id.get(a['parent_id']), set()
+        while p is not None and p['id'] not in seen and line is None:
+            seen.add(p['id'])
+            line = IS_HEADER_LINE.get(' '.join((p['name'] or '').lower().split()))
+            p = by_id.get(p['parent_id'])
+        out[code] = line or IS_FSLINE_LINE.get(a['fs_line']) or IS_CAT_LINE[a['category']]
+    return out
+
+
+def is_layout(book, cols):
+    """Rows of the P&L layout. cols: {column: {code: amount in presentation sign (income +, expense +)}}.
+    Each row has 'values' {column: signed amount, income + / expense -}; lines also list their accounts."""
+    where = is_line_of(book)
+    signed = {c: {code: (v if CAT_SECTION[book.accounts[code]['category']] in CREDIT_SECTIONS else -v)
+                  for code, v in vals.items() if code in where} for c, vals in cols.items()}
+    lines = {}
+    for item in IS_LAYOUT:
+        if item[0] == 'l':
+            lines[item[1]] = {'kind': 'line', 'key': item[1], 'label': item[2], 'values': {c: 0 for c in cols}, 'accounts': []}
+    for code in sorted(where):
+        vals = {c: signed[c].get(code, 0) for c in cols}
+        if not any(vals.values()):
+            continue
+        ln = lines[where[code]]
+        for c in cols:
+            ln['values'][c] += vals[c]
+        ln['accounts'].append({'code': code, 'name': book.accounts[code]['name'], 'values': vals})
+    out = []
+    for item in IS_LAYOUT:
+        if item[0] == 'h':
+            out.append({'kind': 'heading', 'label': item[1]})
+        elif item[0] == 'l':
+            out.append(lines[item[1]])
+        else:
+            out.append({'kind': 'subtotal', 'key': item[1], 'label': item[2], 'accounts': [],
+                        'values': {c: sum(lines[k]['values'][c] for k in item[3]) for c in cols}})
+    # performance measures: EBIT = profit before financing and income taxes (PSAK 118 subtotal);
+    # EBITDA = EBIT + depreciation & amortisation charged in the operating category
+    ebit = next(r for r in out if r.get('key') == 'pbfit')['values']
+    da = {'kind': 'line', 'key': 'da', 'label': 'Penyusutan dan Amortisasi', 'values': {c: 0 for c in cols}, 'accounts': []}
+    for code in sorted(where):
+        a = book.accounts[code]
+        if where[code] not in OPERATING_LINES or not is_da(a):
+            continue
+        vals = {c: -signed[c].get(code, 0) for c in cols}
+        if not any(vals.values()):
+            continue
+        for c in cols:
+            da['values'][c] += vals[c]
+        da['accounts'].append({'code': code, 'name': a['name'], 'values': vals})
+    out += [{'kind': 'heading', 'label': 'UKURAN KINERJA (EBIT & EBITDA)'},
+            {'kind': 'subtotal', 'key': 'ebit', 'label': 'EBIT (Laba Sebelum Pendanaan dan Pajak Penghasilan)',
+             'accounts': [], 'values': dict(ebit)}, da,
+            {'kind': 'subtotal', 'key': 'ebitda', 'label': 'EBITDA (EBIT + Penyusutan dan Amortisasi)', 'accounts': [],
+             'values': {c: ebit[c] + da['values'][c] for c in cols}}]
+    return out
+
+
 def income_statement(conn, book, date_from, date_to, cmp_from=None, cmp_to=None):
     cmp_from = cmp_from or prior_year_same(date_from)
     cmp_to = cmp_to or prior_year_same(date_to)
@@ -179,8 +437,12 @@ def income_statement(conn, book, date_from, date_to, cmp_from=None, cmp_to=None)
     ratios = {'gross_margin': s_cur['gross_profit'] / rev * 100, 'cogs_ratio': s_cur['cogs'] / rev * 100,
               'opex_ratio': s_cur['opex'] / rev * 100, 'operating_margin': s_cur['operating_profit'] / rev * 100,
               'net_margin': s_cur['net_profit'] / rev * 100} if s_cur['revenue'] else {}
+    layout = is_layout(book, {'amount': cur, 'compare': prv, 'budget': bud})
+    last = next(r for r in layout if r.get('key') == 'total_ci_after_nci')['values']
     return {'from': date_from, 'to': date_to, 'compare_from': cmp_from, 'compare_to': cmp_to, 'sections': secs,
-            'summary': s_cur, 'compare_summary': s_prv, 'budget_summary': s_bud, 'ratios': ratios}
+            'summary': s_cur, 'compare_summary': s_prv, 'budget_summary': s_bud, 'ratios': ratios, 'layout': layout,
+            # the last line of the layout is the profit that goes to equity (Saldo Laba): must equal net profit
+            'layout_ok': last['amount'] == s_cur['net_profit'] and last['compare'] == s_prv['net_profit']}
 
 
 def income_statement_monthly(book, year):
@@ -211,7 +473,15 @@ def income_statement_monthly(book, year):
         sections.append({'key': skey, 'label': label, 'label_id': label_id, 'lines': sl,
                          'months': [sum(l['months'][i] for l in sl) for i in range(12)]})
     summaries = [summarize_is(book, per_month[i]) for i in range(12)]
-    return {'year': year, 'sections': sections, 'summaries': summaries}
+    layout = is_layout(book, {i: per_month[i] for i in range(12)})
+    for r in layout:
+        if 'values' in r:
+            v = r.pop('values')
+            r['months'] = [v[i] for i in range(12)]
+            for a in r.get('accounts', []):
+                av = a.pop('values')
+                a['months'] = [av[i] for i in range(12)]
+    return {'year': year, 'sections': sections, 'summaries': summaries, 'layout': layout}
 
 
 # ------------------------------------------------------------- cash flow
@@ -727,6 +997,29 @@ def consolidation(conn, group_ids, as_of):
         add(ic_lines.get('investment'), -inv); add(ic_lines.get('sub_capital'), -inv)
         entries.append({'label': 'Eliminate investment in subsidiary against subsidiary share capital',
                         'debit': 'Modal Saham (Entitas Anak)', 'credit': 'Investasi pada Entitas Anak', 'amount': inv})
+    # manual eliminations: posted EL journals at consolidation level (scope CONSOL) of this fiscal year up to as_of.
+    # Presentation sign as in the worksheet: assets / expenses +debit, liabilities / equity / income +credit;
+    # their P&L effect also goes to Current Year Profit so the consolidated balance sheet stays balanced.
+    ph = ','.join('?' * len(group_ids))
+    for j in rows(conn.execute(
+            f"SELECT j.id, j.number, j.date, j.description, j.total FROM journals j WHERE j.company_id IN ({ph}) AND j.scope='CONSOL' "
+            f"AND j.status='POSTED' AND j.date BETWEEN ? AND ? ORDER BY j.date, j.number", list(group_ids) + [start, as_of])):
+        lines = rows(conn.execute("SELECT l.debit, l.credit, a.code, a.name, a.category, a.fs_line FROM journal_lines l "
+                                  "JOIN accounts a ON a.id=l.account_id WHERE l.journal_id=? ORDER BY l.line_no", (j['id'],)))
+        profit = 0
+        for l in lines:
+            n = l['debit'] - l['credit']
+            if l['category'] in ('ASSET', 'COGS', 'OPEX', 'OTHER_EXPENSE', 'TAX_EXPENSE'):
+                add(l['fs_line'], n)
+            else:
+                add(l['fs_line'], -n)
+            if l['category'] in IS_CATS:
+                profit -= n
+        if profit:
+            add('current_profit', profit)
+        entries.append({'label': f"{j['number']} · {j['description']}", 'manual': True, 'journal_id': j['id'], 'date': j['date'],
+                        'debit': ', '.join(f"{l['code']} {l['name']}" for l in lines if l['debit']),
+                        'credit': ', '.join(f"{l['code']} {l['name']}" for l in lines if l['credit']), 'amount': j['total']})
     exceptions = []
     if ic['ic_receivable'] != ic['ic_payable']:
         exceptions.append(f"Intercompany balances do not reconcile: receivable {ic['ic_receivable']/100:,.0f} vs payable {ic['ic_payable']/100:,.0f}")
@@ -772,6 +1065,10 @@ def validation(conn, book, company_id, as_of):
     bs = balance_sheet(book, as_of)
     add('bs', 'Balance Sheet balances (Assets = Liabilities + Equity)', bs['balanced'],
         f"Assets {bs['totals']['assets']/100:,.2f} / L+E {bs['totals']['liabilities_equity']/100:,.2f}")
+    rec = bs_reconcile(book, bs_layout(balance_sheet(book, as_of), conn))
+    add('bs_tb', 'Balance Sheet agrees with the Trial Balance', rec['ok'],
+        '; '.join([f"{r['label']} selisih {r['diff']/100:,.2f}" for r in rec['rows'] if r['diff']] +
+                  [f"{m['code']} {m['name']}: {m['reason']}" for m in rec['missing'][:5]]))
     cy = profit(book, fy_start(as_of), as_of)
     cp = next(l for s in bs['sections'] if s['key'] == 'EQ' for l in s['lines'] if l['key'] == 'current_profit')
     add('ni_equity', 'Net income is linked to equity (current-year profit)', cp['amount'] == cy,

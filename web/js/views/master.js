@@ -2,7 +2,8 @@ import { reset, state, api, capi, esc, $, on, can, modal, formData, toast, errTo
 
 const FRAMEWORKS = ['SAK Indonesia (PSAK)', 'SAK EP (Entitas Privat)', 'SAK EMKM', 'SAK Syariah'];
 const DIMS = {
-  branches: { title: 'Cabang (Branches)', one: 'cabang', sub: 'Dimensi pelaporan per cabang' },
+  branches: { title: 'Cabang (Branches)', one: 'cabang', sub: 'Dimensi pelaporan per cabang, dengan Business Area (BA) dan Segment',
+    ph: ['mis. JKT', 'mis. Head Office - DKI Jakarta'] },
   cost_centers: { title: 'Pusat Biaya (Cost Centers)', one: 'pusat biaya', sub: 'Dimensi analitis per baris jurnal' },
 };
 const PROVINCES = ['Aceh', 'Sumatera Utara', 'Sumatera Barat', 'Riau', 'Kepulauan Riau', 'Jambi', 'Sumatera Selatan', 'Kepulauan Bangka Belitung', 'Bengkulu', 'Lampung', 'DKI Jakarta', 'Jawa Barat', 'Banten', 'Jawa Tengah', 'DI Yogyakarta', 'Jawa Timur', 'Bali', 'Nusa Tenggara Barat', 'Nusa Tenggara Timur', 'Kalimantan Barat', 'Kalimantan Tengah', 'Kalimantan Selatan', 'Kalimantan Timur', 'Kalimantan Utara', 'Sulawesi Utara', 'Gorontalo', 'Sulawesi Tengah', 'Sulawesi Barat', 'Sulawesi Selatan', 'Sulawesi Tenggara', 'Maluku', 'Maluku Utara', 'Papua', 'Papua Barat', 'Papua Barat Daya', 'Papua Tengah', 'Papua Pegunungan', 'Papua Selatan'];
@@ -139,9 +140,9 @@ export async function render(view) {
     <button class="btn btn-sm btn-danger" data-del ${attrs} title="Delete ${esc(name)}">🗑 Delete</button></td>` : '');
   const dimCard = (table) => `<div class="card"><div class="card-head"><h3>${DIMS[table].title}</h3><span class="sub">${DIMS[table].sub}</span>
       <div class="right">${admin ? `<button class="btn btn-sm btn-gold" data-add="${table}">+ Add</button>` : ''}</div></div>
-    <div class="table-wrap"><table class="t"><thead><tr><th>Kode</th><th>Nama</th>${admin ? '<th class="num">Aksi</th>' : ''}</tr></thead><tbody>
-    ${L[table].map((b) => `<tr><td class="mono">${esc(b.code)}</td><td>${esc(b.name)}</td>${actions(`data-t="${table}" data-id="${b.id}"`, b.code)}</tr>`).join('')
-      || `<tr><td colspan="3" class="empty">Belum ada ${DIMS[table].one}.</td></tr>`}</tbody></table></div></div>`;
+    <div class="table-wrap"><table class="t"><thead><tr>${table === 'branches' ? '<th>Kode</th><th>BA</th><th>Nama</th><th>Segment</th>' : '<th>Kode</th><th>Nama</th>'}${admin ? '<th class="num">Aksi</th>' : ''}</tr></thead><tbody>
+    ${L[table].map((b) => `<tr><td class="mono">${esc(b.code)}</td>${table === 'branches' ? `<td class="mono">${esc(b.business_area || '')}</td>` : ''}<td>${esc(b.name)}</td>${table === 'branches' ? `<td>${esc(b.segment || '')}</td>` : ''}${actions(`data-t="${table}" data-id="${b.id}"`, b.code)}</tr>`).join('')
+      || `<tr><td colspan="${table === 'branches' ? 5 : 3}" class="empty">Belum ada ${DIMS[table].one}.</td></tr>`}</tbody></table></div></div>`;
 
   view.innerHTML = `
   <div class="page-head"><div><h1>Master Data Perusahaan</h1><div class="sub">Profil perusahaan, cabang, pusat biaya, mata uang dan pos laporan keuangan yang dipakai semua modul</div></div></div>
@@ -318,8 +319,11 @@ export async function render(view) {
     modal({
       title: `${rec ? 'Edit' : 'Tambah'} ${what}${rec ? ` · ${rec.code}` : ''}`,
       body: `<form id="md-form" class="form-grid">
-        <label>Kode<input name="code" value="${esc(rec?.code || '')}" required maxlength="${isCur ? 3 : 12}" ${isCur && rec ? 'disabled title="Kode ISO mata uang tidak dapat diubah"' : ''} ${isCur ? 'placeholder="mis. SGD" style="text-transform:uppercase"' : ''}></label>
-        <label class="span2">Nama<input name="name" value="${esc(rec?.name || '')}" required></label>
+        <label>Kode<input name="code" value="${esc(rec?.code || '')}" required maxlength="${isCur ? 3 : 12}" ${isCur && rec ? 'disabled title="Kode ISO mata uang tidak dapat diubah"' : ''} ${isCur ? 'placeholder="mis. SGD" style="text-transform:uppercase"' : DIMS[table]?.ph ? `placeholder="${DIMS[table].ph[0]}" style="text-transform:uppercase"` : ''}></label>
+        <label class="span2">Nama<input name="name" value="${esc(rec?.name || '')}" required ${DIMS[table]?.ph ? `placeholder="${DIMS[table].ph[1]}"` : ''}></label>
+        ${table === 'branches' ? `<label>Business Area (BA)<input name="business_area" value="${esc(rec?.business_area || '')}" maxlength="12" placeholder="mis. 1100"></label>
+        <label class="span2">Segment<input name="segment" value="${esc(rec?.segment || '')}" maxlength="60" list="seg-list" placeholder="Pilih atau ketik segment baru, mis. Rental"></label>
+        <datalist id="seg-list">${[...new Set(['Rental', 'Juru Mudi', 'Logistik', 'Used Cars', ...L.branches.map((b) => b.segment).filter(Boolean)])].sort().map((x) => `<option value="${esc(x)}">`).join('')}</datalist>` : ''}
         ${isCur ? `<label>Kurs default ke IDR<input name="rate" class="num" value="${rec ? String(rec.rate).replace('.', ',') : ''}" required></label>` : ''}
       </form>${rec && !isCur ? '<div class="dim small">Mengubah kode/nama tidak mengubah jurnal yang sudah ada; laporan akan menampilkan nama baru.</div>' : ''}
       <div class="form-error" id="md-err"></div>`,

@@ -33,9 +33,9 @@ export async function render(view) {
   <div class="filters"><label>As at<input type="date" id="f-asof" value="${asOf}"></label><button class="btn btn-primary" id="apply">Consolidate</button><span class="spacer"></span>
     ${checkBadge(d.balanced, `Consolidated BS balanced (${money(d.total_assets)})`, 'Consolidated BS not balanced')}</div>
   ${d.exceptions.map((x) => `<div class="alert warn">⚠ ${esc(x)}</div>`).join('')}
-  <div class="card" style="margin-bottom:16px"><div class="card-head"><h3>Elimination entries</h3><span class="sub">Generated automatically from intercompany-tagged accounts (account types IC_*, investment in subsidiary)</span></div>
+  <div class="card" style="margin-bottom:16px"><div class="card-head"><h3>Elimination entries</h3><span class="sub">Otomatis dari akun antar-perusahaan (tipe akun IC_*, investasi pada entitas anak) dan manual dari menu <a href="#/elimination">Eliminasi</a></span></div>
     <div class="table-wrap"><table class="t"><thead><tr><th>#</th><th>Elimination</th><th>Debit</th><th>Credit</th><th class="num">Amount</th></tr></thead><tbody>
-    ${d.eliminations.map((e, i) => `<tr><td>EL-${i + 1}</td><td>${esc(e.label)}</td><td>${esc(e.debit)}</td><td>${esc(e.credit)}</td><td class="num">${money(e.amount)}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No intercompany balances to eliminate.</td></tr>'}
+    ${d.eliminations.map((e, i) => `<tr><td>${e.manual ? '<span class="badge b-posted" title="Jurnal eliminasi manual">Manual</span>' : `EL-${i + 1}`}</td><td>${esc(e.label)}</td><td>${esc(e.debit)}</td><td>${esc(e.credit)}</td><td class="num">${money(e.amount)}</td></tr>`).join('') || '<tr><td colspan="5" class="empty">No intercompany balances to eliminate.</td></tr>'}
     </tbody></table></div></div>
   <div class="table-wrap tall"><table class="t" id="cons-t"><thead><tr><th data-w="40">Line item</th>${d.entities.map((e) => `<th class="num">${esc(e.code)}</th>`).join('')}<th class="num">Eliminations</th><th class="num">Consolidated</th></tr></thead><tbody>${html}</tbody></table></div>`;
   $('#apply', view).onclick = () => { setQs({ as_of: $('#f-asof', view).value }); render(view); };

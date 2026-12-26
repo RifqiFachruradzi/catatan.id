@@ -82,12 +82,15 @@ class Book:
     consolidation group. Balances are keyed by account code and are
     debit-positive (debit minus credit), in minor units."""
 
-    def __init__(self, conn, company_ids, consolidated=False, branch_id=None, cost_center_id=None):
+    def __init__(self, conn, company_ids, consolidated=False, branch_id=None, cost_center_id=None, branch_ids=None, area=None):
         self.conn = conn
         self.company_ids = list(company_ids)
         self.consolidated = consolidated
         self.branch_id = branch_id
+        # branch_ids: only journals of these branches (e.g. every branch of one Business Area / Segment); None = no limit
+        self.branch_ids = None if branch_ids is None else sorted(set(branch_ids))
         self.cost_center_id = cost_center_id
+        self.area = area     # (business_area, segment) filter behind branch_ids: the opening balance follows it
         ph = ','.join('?' * len(self.company_ids))
         accts = rows(conn.execute(
             f"SELECT a.*, f.statement fs_statement, f.section fs_section, f.label fs_label, f.label_en fs_label_en, "
@@ -127,9 +130,9 @@ class Book:
         if only_types:
             sql += f"AND j.journal_type IN ({','.join('?' * len(only_types))}) "
             params += list(only_types)
-        if self.branch_id:
-            sql += "AND j.branch_id = ? "
-            params.append(self.branch_id)
+        b_sql, b_par = self.branch_sql()
+        sql += b_sql
+        params += b_par
         if self.cost_center_id:
             sql += "AND l.cost_center_id = ? "
             params.append(self.cost_center_id)
@@ -138,10 +141,85 @@ class Book:
         self._cache[key] = out
         return out
 
+    def branch_sql(self):
+        """SQL (on journals j) and parameters for the branch / Business Area / Segment filter."""
+        sql, params = '', []
+        if self.branch_id:
+            sql += "AND j.branch_id = ? "
+            params.append(self.branch_id)
+        if self.branch_ids is not None:
+            sql += f"AND j.branch_id IN ({','.join('?' * len(self.branch_ids))}) " if self.branch_ids else "AND 0 "
+            params += self.branch_ids
+        return sql, params
+
+    def sums_by_area(self, date_from, date_to, exclude_types=()):
+        """Period debit / credit per account and per Business Area + Segment of the journal's branch
+        (same filters as sums). {code: [(business_area, segment, debit, credit), ...]}; None = no BA / segment."""
+        ph = ','.join('?' * len(self.company_ids))
+        sql = (f"SELECT a.code, b.business_area ba, b.segment seg, SUM(l.debit) d, SUM(l.credit) c FROM journal_lines l "
+               f"JOIN journals j ON j.id=l.journal_id JOIN accounts a ON a.id=l.account_id LEFT JOIN branches b ON b.id=j.branch_id "
+               f"WHERE j.company_id IN ({ph}) AND j.status='POSTED' AND j.date >= ? AND j.date <= ? ")
+        params = list(self.company_ids) + [date_from, date_to]
+        sql += "AND j.scope IN ('ENTITY','CONSOL') " if self.consolidated else "AND j.scope='ENTITY' "
+        if exclude_types:
+            sql += f"AND j.journal_type NOT IN ({','.join('?' * len(exclude_types))}) "
+            params += list(exclude_types)
+        b_sql, b_par = self.branch_sql()
+        sql += b_sql
+        params += b_par
+        if self.cost_center_id:
+            sql += "AND l.cost_center_id = ? "
+            params.append(self.cost_center_id)
+        sql += "GROUP BY a.code, b.business_area, b.segment ORDER BY a.code, b.business_area IS NULL, b.business_area, b.segment IS NULL, b.segment"
+        out = {}
+        for r in self.conn.execute(sql, params):
+            out.setdefault(r['code'], []).append((r['ba'], r['seg'], r['d'] or 0, r['c'] or 0))
+        return out
+
+    def consol_sums(self, date_from, date_to):
+        """Period debit / credit per account of the elimination entries (scope CONSOL) kept by these companies."""
+        ph = ','.join('?' * len(self.company_ids))
+        sql = (f"SELECT a.code, SUM(l.debit) d, SUM(l.credit) c FROM journal_lines l JOIN journals j ON j.id=l.journal_id "
+               f"JOIN accounts a ON a.id=l.account_id WHERE j.company_id IN ({ph}) AND j.status='POSTED' AND j.scope='CONSOL' "
+               f"AND j.date >= ? AND j.date <= ? ")
+        params = list(self.company_ids) + [date_from, date_to]
+        b_sql, b_par = self.branch_sql()
+        sql += b_sql
+        params += b_par
+        if self.cost_center_id:
+            sql += "AND l.cost_center_id = ? "
+            params.append(self.cost_center_id)
+        return {r['code']: (r['d'] or 0, r['c'] or 0) for r in self.conn.execute(sql + "GROUP BY a.code", params)}
+
     def _filtered(self):
-        return bool(self.branch_id or self.cost_center_id)
+        return bool(self.branch_id or self.cost_center_id or self.branch_ids is not None)
+
+    def opening_by_area(self):
+        """Opening balance split per Business Area / Segment, debit +: {code: {(ba, segment): amount}}. Accounts
+        without a split have one entry ('', '') with the whole opening balance."""
+        if 'oba' in self._cache:
+            return self._cache['oba']
+        ph = ','.join('?' * len(self.company_ids))
+        out = {}
+        for r in self.conn.execute(
+                f"SELECT a.code, a.normal_balance, o.business_area ba, o.segment sg, o.amount FROM opening_areas o "
+                f"JOIN accounts a ON a.id=o.account_id WHERE o.company_id IN ({ph})", self.company_ids):
+            v = r['amount'] if r['normal_balance'] == 'D' else -r['amount']
+            d = out.setdefault(r['code'], {})
+            d[(r['ba'], r['sg'])] = d.get((r['ba'], r['sg']), 0) + v
+        for code, total in self._opening.items():
+            if total and code not in out:
+                out[code] = {('', ''): total}
+        self._cache['oba'] = out
+        return out
 
     def opening(self, code):
+        if self.branch_id or self.cost_center_id:
+            return 0
+        if self.area is not None:   # Business Area / Segment filter: the opening balance of those areas
+            ba, sg = self.area
+            return sum(v for (a, s_), v in self.opening_by_area().get(code, {}).items()
+                       if (not ba or a == ba) and (not sg or s_ == sg))
         return 0 if self._filtered() else self._opening.get(code, 0)
 
     def net(self, date_from, date_to, exclude_closing=False):
@@ -168,9 +246,9 @@ class Book:
         sql += "AND j.scope IN ('ENTITY','CONSOL') " if self.consolidated else "AND j.scope='ENTITY' "
         if exclude_closing:
             sql += "AND j.journal_type <> 'CL' "
-        if self.branch_id:
-            sql += "AND j.branch_id = ? "
-            params.append(self.branch_id)
+        b_sql, b_par = self.branch_sql()
+        sql += b_sql
+        params += b_par
         if self.cost_center_id:
             sql += "AND l.cost_center_id = ? "
             params.append(self.cost_center_id)
@@ -432,10 +510,31 @@ def check_subledgers(conn, company_id, lines, date, jid=None, trusted=False):
         subledger.check_applications(conn, company_id, lines, jid)
 
 
+def group_parent_check(conn, company_id):
+    """Consolidation (elimination) journals are kept by the group parent: a company with subsidiaries."""
+    if not conn.execute("SELECT 1 FROM companies WHERE parent_id=? AND is_active=1 AND COALESCE(entity_status,'SUBSIDIARY_DIRECT') "
+                        "IN ('SUBSIDIARY_DIRECT','SUBSIDIARY_INDIRECT')", (company_id,)).fetchone():
+        raise AccountingError("Jurnal eliminasi dicatat di perusahaan induk grup konsolidasi (perusahaan yang punya entitas anak).")
+
+
+def _scope(conn, company_id, data, jtype, system):
+    """ENTITY = the company's own books (incl. Adjustment, type AJ); CONSOL = consolidation only (Eliminasi, type EL)."""
+    scope = (data.get('scope') or 'ENTITY').upper()
+    if scope not in ('ENTITY', 'CONSOL'):
+        raise AccountingError("Unknown journal scope.")
+    if scope == 'CONSOL':
+        if jtype != 'EL':
+            raise AccountingError("Jurnal level konsolidasi harus bertipe EL (Eliminasi).")
+        group_parent_check(conn, company_id)
+    elif jtype in SYSTEM_TYPES and not system:
+        raise AccountingError("Closing and FX revaluation entries are generated by the system; "
+                              "elimination entries are entered on the Eliminasi page (consolidation level).")
+    return scope
+
+
 def create_journal(conn, company_id, user, data, ip=None, system=False, trusted=False, source=None):
     h = _header(conn, company_id, data)
-    if h['journal_type'] in SYSTEM_TYPES and not system:
-        raise AccountingError("Closing, elimination and FX revaluation entries are generated by the system.")
+    scope = _scope(conn, company_id, data, h['journal_type'], system)
     if h['journal_type'] == 'GR' and source != 'PO' and not trusted:
         raise AccountingError("Goods receipts are recorded from Purchasing, against an approved purchase order.")
     ensure_open(conn, company_id, h['date'])
@@ -446,10 +545,12 @@ def create_journal(conn, company_id, user, data, ip=None, system=False, trusted=
         "INSERT INTO journals(company_id,branch_id,number,date,journal_type,scope,description,reference,counterparty,"
         "counterparty_company_id,currency,rate,status,created_by,partner_id,due_date) "
         "VALUES (?,?,?,?,?,?,?,?,?,?,?,?, 'DRAFT', ?,?,?)",
-        (company_id, h['branch_id'], number, h['date'], h['journal_type'], data.get('scope', 'ENTITY'),
+        (company_id, h['branch_id'], number, h['date'], h['journal_type'], 'ENTITY',
          h['description'], h['reference'], h['counterparty'], h['counterparty_company_id'], h['currency'], h['rate'],
          user['id'], h['partner_id'], h['due_date']))
     jid = cur.lastrowid
+    if scope != 'ENTITY':
+        conn.execute("UPDATE journals SET scope=? WHERE id=?", (scope, jid))
     total = _write_lines(conn, jid, lines)
     conn.execute("UPDATE journals SET total=? WHERE id=?", (total, jid))
     audit(conn, user['id'], company_id, 'CREATE', 'journal', jid, {'number': number, 'total': total}, ip)
@@ -468,7 +569,10 @@ def update_journal(conn, company_id, user, jid, data, ip=None):
         raise AccountingError(f"This journal was generated from purchase order {po[0]}: void it and record the receipt or invoice "
                               f"again from Purchasing, so the order, the stock and the ledger stay matched.", status=409)
     h = _header(conn, company_id, data)
-    if h['journal_type'] in SYSTEM_TYPES or (h['journal_type'] == 'GR' and j['journal_type'] != 'GR'):
+    if j['scope'] == 'CONSOL':   # an elimination stays an elimination
+        if h['journal_type'] != 'EL':
+            raise AccountingError("Jurnal level konsolidasi harus bertipe EL (Eliminasi).")
+    elif h['journal_type'] in SYSTEM_TYPES or (h['journal_type'] == 'GR' and j['journal_type'] != 'GR'):
         raise AccountingError("System journal types cannot be set manually.")
     ensure_open(conn, company_id, h['date'])
     lines = normalize_lines(conn, company_id, data.get('lines'), h['rate'], h['currency'], h['journal_type'], h['partner_id'])
@@ -550,7 +654,7 @@ def reverse_journal(conn, company_id, user, jid, date, ip=None):
     j = get_journal(conn, company_id, jid)
     if j['status'] != 'POSTED':
         raise AccountingError("Only posted journals can be reversed.", status=409)
-    if j['journal_type'] in SYSTEM_TYPES:
+    if j['journal_type'] in SYSTEM_TYPES and j['scope'] != 'CONSOL':
         raise AccountingError("System journals cannot be reversed manually.", status=409)
     if conn.execute("SELECT 1 FROM journals WHERE reversal_of=? AND status<>'VOID'", (jid,)).fetchone():
         raise AccountingError("This journal has already been reversed.", status=409)
@@ -558,6 +662,7 @@ def reverse_journal(conn, company_id, user, jid, date, ip=None):
         'date': date or j['date'], 'journal_type': j['journal_type'], 'branch_id': j['branch_id'],
         'description': f"Reversal of {j['number']}: {j['description']}"[:500], 'reference': j['number'],
         'counterparty': j['counterparty'], 'currency': j['currency'], 'rate': j['rate'], 'partner_id': j['partner_id'],
+        'scope': j['scope'],
         'lines': [{'account_id': l['account_id'], 'cost_center_id': l['cost_center_id'], 'partner_id': l['partner_id'],
                    'description': l['description'], 'debit': l['credit_fc'] / 100, 'credit': l['debit_fc'] / 100,
                    'item_id': l['item_id'], 'qty': abs(l['qty']) if l['qty'] is not None else None,

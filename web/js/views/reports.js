@@ -47,27 +47,27 @@ async function statementsPack(asOf) {
   const bsRows = [];
   const t = bs.totals;
   const sec = Object.fromEntries(bs.sections.map((s) => [s.key, s]));
-  const addSec = (keys, label, a, b) => {
-    keys.forEach((k) => {
-      const s = sec[k];
-      bsRows.push({ cells: [s.label, '', '', ''], style: 'section' });
-      s.lines.forEach((l) => bsRows.push([l.label, l.note_no || '', l.amount, l.compare]));
-      bsRows.push({ cells: [`Total ${s.label}`, '', s.total, s.compare_total], style: 'subtotal' });
-    });
-    bsRows.push({ cells: [label, '', a, b], style: 'total' });
+  const addSec = (k) => {
+    const s = sec[k];
+    bsRows.push({ cells: [s.label, '', '', ''], style: 'section' });
+    s.lines.forEach((l) => bsRows.push(l.subtotal ? { cells: [l.label, '', l.amount, l.compare], style: 'subtotal' } : [l.label, l.note_no || '', l.amount, l.compare]));
+    bsRows.push({ cells: [`Total ${s.label_id}`, '', s.total, s.compare_total], style: 'subtotal' });
   };
-  addSec(['CA', 'NCA'], 'TOTAL ASSETS', t.assets, t.compare_assets);
-  addSec(['CL', 'NCL'], 'TOTAL LIABILITIES', t.liabilities, t.compare_liabilities);
-  addSec(['EQ'], 'TOTAL EQUITY', t.equity, t.compare_equity);
-  bsRows.push({ cells: ['TOTAL LIABILITIES & EQUITY', '', t.liabilities_equity, t.compare_liabilities_equity], style: 'total' });
+  bsRows.push({ cells: ['ASET', '', '', ''], style: 'section' });
+  addSec('CA'); addSec('NCA');
+  bsRows.push({ cells: ['TOTAL ASET', '', t.assets, t.compare_assets], style: 'total' });
+  bsRows.push({ cells: ['LIABILITAS DAN EKUITAS', '', '', ''], style: 'section' });
+  addSec('CL'); addSec('NCL');
+  bsRows.push({ cells: ['TOTAL LIABILITAS', '', t.liabilities, t.compare_liabilities], style: 'total' });
+  addSec('EQ');
+  bsRows.push({ cells: ['TOTAL LIABILITAS DAN EKUITAS', '', t.liabilities_equity, t.compare_liabilities_equity], style: 'total' });
 
   const isRows = [];
-  const S = is.summary, P = is.compare_summary;
-  const isSec = Object.fromEntries(is.sections.map((s) => [s.key, s]));
-  const addIs = (k) => { const s = isSec[k]; if (!s) return; isRows.push({ cells: [s.label, '', '', '', ''], style: 'section' }); s.lines.forEach((l) => isRows.push([l.label, l.note_no || '', l.amount, l.compare, l.budget])); isRows.push({ cells: [`Total ${s.label}`, '', s.total, s.compare_total, s.budget_total], style: 'subtotal' }); };
-  const tot = (l, k) => isRows.push({ cells: [l, '', S[k], P[k], is.budget_summary[k]], style: 'total' });
-  addIs('REV'); addIs('COGS'); tot('GROSS PROFIT', 'gross_profit'); addIs('OPEX'); tot('OPERATING PROFIT', 'operating_profit');
-  addIs('OI'); addIs('OE'); tot('PROFIT BEFORE TAX', 'pbt'); addIs('TAX'); tot('NET PROFIT AFTER TAX', 'net_profit');
+  is.layout.forEach((r) => {
+    if (r.kind === 'heading') isRows.push({ cells: [r.label, '', '', '', ''], style: 'section' });
+    else if (r.kind === 'subtotal') isRows.push({ cells: [r.label, '', r.values.amount, r.values.compare, r.values.budget], style: 'total' });
+    else isRows.push([r.label, '', r.values.amount, r.values.compare, r.values.budget]);
+  });
 
   const cfRows = [];
   cf.sections.forEach((s) => { cfRows.push({ cells: [s.label, ''], style: 'section' }); s.items.forEach((i) => cfRows.push([i.label, i.amount])); cfRows.push({ cells: [`Net cash from ${s.label.toLowerCase()}`, s.total], style: 'subtotal' }); });

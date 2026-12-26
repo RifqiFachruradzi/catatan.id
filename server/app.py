@@ -21,6 +21,7 @@ from urllib.parse import urlparse, parse_qs, quote
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import assets
+import psak
 import calk
 import exporters
 import fx
@@ -29,7 +30,7 @@ import procurement
 import reports
 import subledger
 import taxdocs
-from db import connect, init_schema, rows, one, Tx, BASE_DIR, DB_PATH
+from db import connect, init_schema, sync_fs_lines, install_coa_for_empty_companies, rows, one, Tx, BASE_DIR, DB_PATH
 from ledger import (Book, AccountingError, JOURNAL_TYPES, CATEGORIES, audit, create_journal, update_journal,
                     submit_journal, approve_journal, reject_journal, delete_journal, reverse_journal, get_journal,
                     close_period, reopen_period, annual_closing, day_before, to_minor, month_end, parse_date,
@@ -51,6 +52,8 @@ ROLE_ANY = ('admin', 'accountant', 'approver', 'viewer')
 # Development mode: sign in with a username only (empty password). Enabled by CATATAN_DEV=1 or --dev,
 # and only ever on a loopback host (main() refuses otherwise). Never enable it in production.
 DEV_MODE = os.environ.get('CATATAN_DEV') == '1'
+# In development mode a request without a session is treated as this user, so the login screen is skipped.
+DEV_USER = (os.environ.get('CATATAN_DEV_USER') or 'admin').strip().lower()
 
 _login_failures = {}
 _lock = threading.Lock()
@@ -92,7 +95,18 @@ def company_guard(conn, cid):
 
 
 def book_for(conn, cid, q):
-    return Book(conn, [cid], branch_id=q1(q, 'branch', None, int), cost_center_id=q1(q, 'cc', None, int))
+    # ba / seg: Business Area / Segment of the branch (Master Data Perusahaan) -> journals of all those branches
+    ba, seg = (q1(q, 'ba') or '').strip(), (q1(q, 'seg') or '').strip()
+    ids = None
+    if ba or seg:
+        sql, par = "SELECT id FROM branches WHERE company_id=?", [cid]
+        if ba:
+            sql += " AND business_area=?"; par.append(ba)
+        if seg:
+            sql += " AND segment=?"; par.append(seg)
+        ids = [r[0] for r in conn.execute(sql, par)]
+    return Book(conn, [cid], branch_id=q1(q, 'branch', None, int), cost_center_id=q1(q, 'cc', None, int), branch_ids=ids,
+                area=(ba, seg) if ba or seg else None)
 
 
 def today():
@@ -122,7 +136,7 @@ def login(ctx, body):
             raise HttpError(429, "Too many failed attempts. Try again in 5 minutes.")
     u = one(ctx.conn.execute("SELECT * FROM users WHERE username=? AND is_active=1", (username,)))
     ok = False
-    dev_login = DEV_MODE and password == ''
+    dev_login = DEV_MODE  # development mode: the password is ignored, the username alone signs in
     if u and dev_login:
         ok = True
     elif u:
@@ -200,6 +214,7 @@ def lookups(ctx, q, cid):
         'items': rows(conn.execute("SELECT id, code, name, unit, category, account_id, cogs_account_id, revenue_account_id, "
                                    "sale_price, is_active FROM items WHERE company_id=? ORDER BY code", (cid,))),
         'fs_lines': rows(conn.execute("SELECT * FROM fs_lines ORDER BY sort")),
+        'parent_groups': [{k: v for k, v in x.items() if k != 'root'} for x in PARENT_GROUPS],
         'tax_codes': rows(conn.execute("SELECT t.*, a.code account_code FROM tax_codes t LEFT JOIN accounts a ON a.id=t.account_id "
                                        "WHERE t.company_id=? AND t.is_active=1 ORDER BY t.code", (cid,))),
         'settings': {r['key']: r['value'] for r in conn.execute("SELECT key, value FROM settings WHERE company_id=?", (cid,))},
@@ -476,8 +491,23 @@ def add_dimension(ctx, body, cid, table):
     if ctx.conn.execute(f"SELECT 1 FROM {table} WHERE company_id=? AND code=?", (cid, code)).fetchone():
         raise HttpError(409, f"Code {code} already exists.")
     new = ctx.conn.execute(f"INSERT INTO {table}(company_id,code,name) VALUES (?,?,?)", (cid, code, name[:120])).lastrowid
-    audit(ctx.conn, ctx.user['id'], cid, 'CREATE', table, new, {'code': code, 'name': name}, ctx.ip)
+    extra = _branch_extra(body) if table == 'branches' else {}
+    if extra:
+        ctx.conn.execute("UPDATE branches SET business_area=?, segment=? WHERE id=?", (extra['business_area'], extra['segment'], new))
+    audit(ctx.conn, ctx.user['id'], cid, 'CREATE', table, new, {'code': code, 'name': name, **extra}, ctx.ip)
     return {'id': new}
+
+
+def _branch_extra(body, old=None):
+    """Business Area (BA, e.g. 1100) and Segment (e.g. Rental) of a branch; both optional."""
+    def g(k, n):
+        v = body.get(k) if k in body else (old[k] if old else None)
+        v = (str(v).strip() if v is not None else '')[:n]
+        return v or None
+    ba, seg = g('business_area', 12), g('segment', 60)
+    if ba:
+        ba = ba.upper()
+    return {'business_area': ba, 'segment': seg}
 
 
 DIM_LABEL = {'branches': 'branch', 'cost_centers': 'cost center'}
@@ -506,8 +536,13 @@ def update_dimension(ctx, body, cid, table, did):
     if ctx.conn.execute(f"SELECT 1 FROM {table} WHERE company_id=? AND code=? AND id<>?", (cid, code, did)).fetchone():
         raise HttpError(409, f"Code {code} already exists.")
     ctx.conn.execute(f"UPDATE {table} SET code=?, name=? WHERE id=?", (code, name[:120], did))
-    audit(ctx.conn, ctx.user['id'], cid, 'UPDATE', table, did, {'before': {'code': old['code'], 'name': old['name']},
-                                                                'after': {'code': code, 'name': name}}, ctx.ip)
+    before, after = {'code': old['code'], 'name': old['name']}, {'code': code, 'name': name}
+    if table == 'branches':
+        extra = _branch_extra(body, old)
+        ctx.conn.execute("UPDATE branches SET business_area=?, segment=? WHERE id=?", (extra['business_area'], extra['segment'], did))
+        before.update(business_area=old['business_area'], segment=old['segment'])
+        after.update(extra)
+    audit(ctx.conn, ctx.user['id'], cid, 'UPDATE', table, did, {'before': before, 'after': after}, ctx.ip)
     return {'ok': True}
 
 
@@ -596,7 +631,7 @@ def list_accounts(ctx, q, cid):
     book = Book(ctx.conn, [cid])
     bal = book.cumulative(as_of)
     accts = rows(ctx.conn.execute(
-        "SELECT a.*, p.code parent_code, f.label fs_label, f.label_en fs_label_en, "
+        "SELECT a.*, p.code parent_code, f.label fs_label, f.label_en fs_label_en, f.statement fs_statement, "
         "(SELECT COUNT(*) FROM journal_lines l WHERE l.account_id=a.id) usage "
         "FROM accounts a LEFT JOIN accounts p ON p.id=a.parent_id LEFT JOIN fs_lines f ON f.key=a.fs_line "
         "WHERE a.company_id=? ORDER BY a.code", (cid,)))
@@ -627,13 +662,68 @@ def list_accounts(ctx, q, cid):
             'opening_locked': period_status(ctx.conn, cid, go_live) == 'CLOSED'}
 
 
+# Standard parent groups offered in the COA form. Choosing one that the company does not have yet creates its
+# header account (and, for assets and liabilities, the top-level header above it) on save.
+PARENT_GROUPS = [
+    {'key': 'A', 'code': '100-000-000-0000', 'name': 'Aset', 'category': 'ASSET', 'root': None},
+    {'key': 'CA', 'code': '100-100-000-0000', 'name': 'Aset Lancar', 'category': 'ASSET', 'root': ('100-000-000-0000', 'Aset')},
+    {'key': 'NCA', 'code': '100-200-000-0000', 'name': 'Aset Tidak Lancar', 'category': 'ASSET', 'root': ('100-000-000-0000', 'Aset')},
+    {'key': 'L', 'code': '200-000-000-0000', 'name': 'Liabilitas', 'category': 'LIABILITY', 'root': None},
+    {'key': 'CL', 'code': '200-100-000-0000', 'name': 'Liabilitas Jangka Pendek', 'category': 'LIABILITY', 'root': ('200-000-000-0000', 'Liabilitas')},
+    {'key': 'NCL', 'code': '200-200-000-0000', 'name': 'Liabilitas Jangka Panjang', 'category': 'LIABILITY', 'root': ('200-000-000-0000', 'Liabilitas')},
+    {'key': 'EQ', 'code': '300-000-000-0000', 'name': 'Ekuitas', 'category': 'EQUITY', 'root': None},
+    {'key': 'REV', 'code': '400-000-000-0000', 'name': 'Pendapatan', 'category': 'REVENUE', 'root': None},
+    {'key': 'COGS', 'code': '500-000-000-0000', 'name': 'Beban Pokok Pendapatan', 'category': 'COGS', 'root': None},
+    {'key': 'OPEX', 'code': '600-000-000-0000', 'name': 'Beban Usaha', 'category': 'OPEX', 'root': None},
+    {'key': 'OI', 'code': '700-000-000-0000', 'name': 'Pendapatan Lain-lain', 'category': 'OTHER_INCOME', 'root': None},
+    {'key': 'OE', 'code': '800-000-000-0000', 'name': 'Beban Lain-lain', 'category': 'OTHER_EXPENSE', 'root': None},
+    {'key': 'TAX', 'code': '900-000-000-0000', 'name': 'Beban Pajak Penghasilan', 'category': 'TAX_EXPENSE', 'root': None},
+]
+
+
+# Group Akun: the five groups the COA form offers, each covering one or more categories.
+ACCOUNT_GROUP = {'ASSET': 'Aset', 'LIABILITY': 'Liabilitas', 'EQUITY': 'Ekuitas', 'REVENUE': 'Pendapatan', 'OTHER_INCOME': 'Pendapatan',
+                 'COGS': 'Beban', 'OPEX': 'Beban', 'OTHER_EXPENSE': 'Beban', 'TAX_EXPENSE': 'Beban'}
+
+
+def _header_account(conn, cid, code, name, category, parent_id=None):
+    """Return the id of header account `code`, creating it when the company does not have it yet."""
+    r = conn.execute("SELECT id, is_header, category FROM accounts WHERE company_id=? AND code=?", (cid, code)).fetchone()
+    if r:
+        if not r['is_header'] or r['category'] != category:
+            raise HttpError(400, f"Account {code} already exists and is not a {category} header account.")
+        return r['id']
+    nb = 'D' if category in ('ASSET', 'COGS', 'OPEX', 'OTHER_EXPENSE', 'TAX_EXPENSE') else 'C'
+    return conn.execute("INSERT INTO accounts(company_id, code, name, category, parent_id, is_header, normal_balance, cf_line, fiscal_treatment) "
+                        "VALUES (?,?,?,?,?,1,?,'NONE','NONE')", (cid, code, name, category, parent_id, nb)).lastrowid
+
+
+def _resolve_parent_group(conn, cid, key, category):
+    grp = next((x for x in PARENT_GROUPS if x['key'] == key), None)
+    if not grp:
+        raise HttpError(400, "Unknown parent group.")
+    # The account must sit in the same Group Akun as the parent (e.g. an Other Expenses account under Beban Usaha is fine).
+    if ACCOUNT_GROUP[grp['category']] != ACCOUNT_GROUP.get(category):
+        raise HttpError(400, f"Parent {grp['name']} belongs to Group Akun {ACCOUNT_GROUP[grp['category']]}, "
+                             f"but the account is {ACCOUNT_GROUP.get(category, category)}.")
+    root = _header_account(conn, cid, *grp['root'], grp['category']) if grp['root'] else None
+    return _header_account(conn, cid, grp['code'], grp['name'], grp['category'], root)
+
+
 def _account_payload(conn, cid, body, existing=None):
     def g(k, default=None):
         return body.get(k) if k in body else (existing[k] if existing else default)
-    code = (g('code') or '').strip()
+    # Account numbers are 13 digits, formatted 000-000-000-0000; the digits alone are accepted and get the dashes added.
+    # An existing account keeps an older-format code as long as the code is not changed.
+    raw = str(g('code') or '').strip()
+    digits = re.sub(r'\D', '', raw)
+    if existing and raw == existing['code']:
+        code = raw
+    elif len(digits) == 13 and re.match(r'^[\d\-\s]*$', raw):
+        code = f"{digits[:3]}-{digits[3:6]}-{digits[6:9]}-{digits[9:]}"
+    else:
+        raise HttpError(400, "Account code must be 13 digits, formatted 000-000-000-0000.")
     name = (g('name') or '').strip()
-    if not re.match(r'^[0-9A-Za-z.\-]{1,20}$', code):
-        raise HttpError(400, "Account code must be 1-20 characters (digits, letters, '.', '-').")
     if not name:
         raise HttpError(400, "Account name is required.")
     cat = g('category')
@@ -643,6 +733,8 @@ def _account_payload(conn, cid, body, existing=None):
     if nb not in ('D', 'C'):
         raise HttpError(400, "Normal balance must be D or C.")
     parent = g('parent_id') or None
+    if isinstance(parent, str) and parent.startswith('grp:'):
+        parent = _resolve_parent_group(conn, cid, parent[4:], cat)
     if parent:
         p = conn.execute("SELECT id, is_header FROM accounts WHERE id=? AND company_id=?", (parent, cid)).fetchone()
         if not p or not p['is_header']:
@@ -659,12 +751,13 @@ def _account_payload(conn, cid, body, existing=None):
         if (f['statement'] == 'BS') != bs:
             raise HttpError(400, "Financial statement mapping does not match the account category.")
     elif not is_header:
-        raise HttpError(400, "Postable accounts must be mapped to a financial statement line.")
+        raise HttpError(400, "Postable accounts must be mapped to a financial statement line. "
+                             "For a header (summary) account, tick 'Header (summary) account'.")
     cf = g('cf_line') or 'NONE'
     if cf not in ('CASH', 'OPERATING', 'NONCASH', 'INVESTING', 'FINANCING', 'NONE'):
         raise HttpError(400, "Invalid cash flow mapping.")
     fis = g('fiscal_treatment') or 'DEDUCTIBLE'
-    if fis not in ('DEDUCTIBLE', 'NON_DEDUCTIBLE', 'FINAL_TAXED', 'NON_TAXABLE', 'TEMPORARY'):
+    if fis not in ('NONE', 'DEDUCTIBLE', 'NON_DEDUCTIBLE', 'FINAL_TAXED', 'NON_TAXABLE', 'TEMPORARY'):
         raise HttpError(400, "Invalid fiscal treatment.")
     ob = to_minor(body['opening_balance']) if 'opening_balance' in body else (existing['opening_balance'] if existing else 0)
     if is_header and ob:
@@ -683,7 +776,10 @@ def _account_payload(conn, cid, body, existing=None):
             'parent_id': parent, 'is_header': is_header, 'normal_balance': nb, 'fs_line': fs_line, 'cf_line': cf,
             'fiscal_treatment': fis, 'is_related_party': 1 if g('is_related_party') else 0,
             'is_active': 0 if g('is_active', 1) in (0, False, '0') else 1, 'opening_balance': ob,
-            'currency': currency, 'opening_balance_fc': obfc, 'description': (g('description') or '')[:500]}
+            'currency': currency, 'opening_balance_fc': obfc, 'description': (g('description') or '')[:500],
+            'kelompok': (g('kelompok') or '').strip()[:100] or None,
+            'sub_akun': (g('sub_akun') or '').strip()[:100] or None,
+            'account_no': (g('account_no') or '').strip()[:50] or None}
 
 
 @route('POST', r'/api/c/(\d+)/accounts', roles=ROLE_WRITE)
@@ -727,8 +823,56 @@ def update_account(ctx, body, cid, aid):
     sets = ', '.join(f"{k}=?" for k in p)
     ctx.conn.execute(f"UPDATE accounts SET {sets} WHERE id=?", (*p.values(), aid))
     changed = {k: [ex[k], v] for k, v in p.items() if ex[k] != v}
+    if p['opening_balance'] != ex['opening_balance'] or p['opening_balance_fc'] != ex['opening_balance_fc']:
+        # remember where the opening balance came from (shown as "Sumber" on the Trial Balance)
+        excel = str(body.get('opening_source') or '').upper() == 'EXCEL'
+        src = None if not (p['opening_balance'] or p['opening_balance_fc']) else 'EXCEL' if excel else 'MANUAL'
+        ref = f"{str(body.get('opening_source_ref') or '')[:150]} · {dt.datetime.now().strftime('%Y-%m-%d %H:%M')}" if src == 'EXCEL' else None
+        ctx.conn.execute("UPDATE accounts SET opening_source=?, opening_source_ref=? WHERE id=?", (src, ref, aid))
+        changed['opening_source'] = [ex['opening_source'], src]
+    areas_changed = _save_opening_areas(ctx.conn, cid, aid, body, p['opening_balance'], ex['opening_balance'])
+    if areas_changed is not None:
+        changed['opening_areas'] = areas_changed
     audit(ctx.conn, ctx.user['id'], cid, 'UPDATE', 'account', aid, changed, ctx.ip)
     return {'ok': True}
+
+
+def _save_opening_areas(conn, cid, aid, body, total, old_total):
+    """Opening balance per Business Area / Segment. body['opening_areas'] = [{business_area, segment, amount}] replaces
+    the split (its sum must equal the opening balance). Without it, a changed total keeps the split rows and puts the
+    difference on the row without BA / Segment."""
+    if isinstance(body.get('opening_areas'), list):
+        out, seen = [], set()
+        for x in body['opening_areas']:
+            ba, sg = str(x.get('business_area') or '').strip().upper()[:12], str(x.get('segment') or '').strip()[:60]
+            if (ba, sg) in seen:
+                raise HttpError(400, f"Business Area {ba or '—'} / Segment {sg or '—'} muncul dua kali.")
+            seen.add((ba, sg))
+            try:
+                amt = to_minor(x.get('amount') or 0)
+            except Exception:
+                raise HttpError(400, "Saldo awal per Business Area / Segment tidak valid.")
+            if amt:
+                out.append((ba, sg, amt))
+        if sum(a for *_, a in out) != total:
+            raise HttpError(400, "Jumlah saldo awal per Business Area / Segment harus sama dengan saldo awal akun.")
+        if len(out) == 1 and out[0][:2] == ('', ''):
+            out = []      # no split at all
+        conn.execute("DELETE FROM opening_areas WHERE account_id=?", (aid,))
+        conn.executemany("INSERT INTO opening_areas(company_id, account_id, business_area, segment, amount) VALUES (?,?,?,?,?)",
+                         [(cid, aid, ba, sg, a) for ba, sg, a in out])
+        return [{'business_area': ba, 'segment': sg, 'amount': a} for ba, sg, a in out]
+    if total == old_total:
+        return None
+    rows_ = conn.execute("SELECT business_area, segment, amount FROM opening_areas WHERE account_id=?", (aid,)).fetchall()
+    if not rows_:
+        return None
+    rest = sum(r['amount'] for r in rows_ if (r['business_area'], r['segment']) != ('', ''))
+    conn.execute("DELETE FROM opening_areas WHERE account_id=? AND business_area='' AND segment=''", (aid,))
+    if total - rest:
+        conn.execute("INSERT INTO opening_areas(company_id, account_id, business_area, segment, amount) VALUES (?,?,'','',?)",
+                     (cid, aid, total - rest))
+    return {'unassigned': total - rest}
 
 
 # accounts the system looks up by type (posting rules); the last active one of each type cannot be deleted
@@ -759,7 +903,7 @@ def delete_account(ctx, body, cid, aid):
         raise HttpError(409, f"Account {ex['code']} cannot be deleted: it is used by {', '.join(uses)}. "
                              f"Set it to Inactive instead to stop new postings.")
     if ex['opening_balance'] or ex['opening_balance_fc']:
-        raise HttpError(409, f"Account {ex['code']} has an opening balance. Set its opening balance to zero first (Opening Balances).")
+        raise HttpError(409, f"Account {ex['code']} has an opening balance. Set its opening balance to zero first (Trial Balance → Saldo Awal).")
     if ex['account_type'] in SYSTEM_ACCOUNT_TYPES and ex['is_active'] and not conn.execute(
             "SELECT 1 FROM accounts WHERE company_id=? AND account_type=? AND is_active=1 AND is_header=0 AND id<>?",
             (cid, ex['account_type'], aid)).fetchone():
@@ -774,7 +918,9 @@ def delete_account(ctx, body, cid, aid):
 @route('GET', r'/api/c/(\d+)/journals')
 def list_journals(ctx, q, cid):
     company_guard(ctx.conn, cid)
-    where, params = ["j.company_id=?", "j.scope='ENTITY'"], [cid]
+    # scope=CONSOL lists the elimination entries (consolidation level); default = the company's own books
+    scope = 'CONSOL' if q1(q, 'scope') == 'CONSOL' else 'ENTITY'
+    where, params = ["j.company_id=?", "j.scope=?"], [cid, scope]
     st = q1(q, 'status')
     if st and st != 'ALL':
         where.append("j.status=?"); params.append(st)
@@ -810,7 +956,7 @@ def list_journals(ctx, q, cid):
         f"FROM journals j LEFT JOIN branches b ON b.id=j.branch_id LEFT JOIN users u ON u.id=j.created_by "
         f"WHERE {w} ORDER BY {sort_col} {direction}, j.id {direction} LIMIT ? OFFSET ?", params + [size, (page - 1) * size]))
     counts = {r[0]: r[1] for r in ctx.conn.execute(
-        "SELECT status, COUNT(*) FROM journals WHERE company_id=? AND scope='ENTITY' GROUP BY status", (cid,))}
+        "SELECT status, COUNT(*) FROM journals WHERE company_id=? AND scope=? GROUP BY status", (cid, scope))}
     return {'items': items, 'total': total[0], 'sum': total[1], 'page': page, 'size': size, 'status_counts': counts}
 
 
@@ -1022,6 +1168,216 @@ def import_journals(ctx, body, cid):
     if not errors:
         audit(ctx.conn, ctx.user['id'], cid, 'IMPORT', 'journal', None, {'file': body.get('filename'), 'journals': len(created)}, ctx.ip)
     return {'created': len(created), 'errors': errors, 'journals': len(groups)}
+
+
+# ------------------------------------------------- opening balances from Excel (Trial Balance → Upload Excel)
+
+OB_COLS = {
+    'code': ('chart of account', 'coa', 'kode akun', 'nomor akun', 'no akun', 'account code', 'account_code', 'kode', 'code'),
+    'open': ('saldo awal', 'opening balance', 'opening_balance', 'beginning balance', 'saldo'),
+    'debit': ('debit', 'dr', 'debit transaksi', 'mutasi debit'),
+    'credit': ('kredit', 'credit', 'cr', 'kredit transaksi', 'mutasi kredit'),
+    # Trial Balance file: Saldo Awal + Debit + Kredit (+ Saldo Akhir). Mutasi is worked out from Debit and Kredit.
+    'close': ('saldo akhir', 'closing balance', 'ending balance', 'saldo akhir sebelum adj', 'saldo akhir sebelum adjustment'),
+    'ba': ('business area', 'bisnis area', 'business_area', 'ba'),
+    'seg': ('segment', 'segmen'),
+}
+
+
+def _ob_head(v):
+    t = re.sub(r'\((rp|idr)\)', ' ', str(v or '').lower())
+    return re.sub(r'[^a-z0-9_]+', ' ', t).strip()
+
+
+def parse_amount(v):
+    """Amount from an Excel cell into minor units: numbers as they are; text in Indonesian (1.500.000,50) or
+    English (1,500,000.50) style, with Rp, spaces and (negative) brackets allowed. Empty = 0."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return 0
+    if isinstance(v, (int, float)):
+        return to_minor(repr(float(v)) if isinstance(v, float) else v)
+    s = re.sub(r'(?i)rp|idr|\s', '', str(v))
+    neg = s.startswith('(') and s.endswith(')')
+    s = s.strip('()')
+    if s.startswith('-'):
+        neg, s = not neg, s[1:]
+    if not s or s == '-':
+        return 0
+    if ',' in s and '.' in s:
+        s = s.replace('.', '').replace(',', '.') if s.rfind(',') > s.rfind('.') else s.replace(',', '')
+    elif ',' in s:
+        s = s.replace(',', '') if re.fullmatch(r'\d{1,3}(,\d{3})+', s) else s.replace(',', '.')
+    elif re.fullmatch(r'\d{1,3}(\.\d{3})+', s):
+        s = s.replace('.', '')                   # 1.500.000 (Indonesian thousands)
+    if not re.fullmatch(r'\d+(\.\d+)?', s):
+        raise ValueError(str(v))
+    m = to_minor(s)
+    return -m if neg else m
+
+
+@route('GET', r'/api/c/(\d+)/opening/import-template', raw=True)
+def opening_template(ctx, q, cid):
+    company_guard(ctx.conn, cid)
+    accts = rows(ctx.conn.execute("SELECT id, code, name, sub_akun, normal_balance, opening_balance, currency FROM accounts "
+                                  "WHERE company_id=? AND is_header=0 AND is_active=1 ORDER BY code", (cid,)))
+    split = {}
+    for r in ctx.conn.execute("SELECT account_id, business_area, segment, amount FROM opening_areas WHERE company_id=? "
+                              "ORDER BY business_area, segment", (cid,)):
+        split.setdefault(r['account_id'], []).append(r)
+    tpl_rows = []
+    for a in accts:
+        nb = 'Debit' if a['normal_balance'] == 'D' else 'Kredit'
+        for x in split.get(a['id']) or [{'business_area': '', 'segment': '', 'amount': a['opening_balance']}]:
+            n = len(tpl_rows) + 2           # Excel row (row 1 = headings)
+            tpl_rows.append([a['code'], a['name'], a['sub_akun'] or '', nb, x['business_area'], x['segment'],
+                             x['amount'] / 100 if x['amount'] else '', '', '',
+                             {'f': f'IF(D{n}="Kredit",I{n}-H{n},H{n}-I{n})'}, ''])
+    co = ctx.conn.execute("SELECT name, go_live_date FROM companies WHERE id=?", (cid,)).fetchone()
+    data = exporters.build_xlsx([
+        {'name': 'Saldo Awal', 'columns': [{'label': 'Chart of Account', 'width': 20}, {'label': 'Akun', 'width': 40},
+                                           {'label': 'Sub Akun', 'width': 34}, {'label': 'Normal Balance', 'width': 14},
+                                           {'label': 'Business Area', 'width': 14}, {'label': 'Segment', 'width': 18},
+                                           {'label': 'Saldo Awal (Rp)', 'width': 20, 'type': 'money'},
+                                           {'label': 'Debit (Rp)', 'width': 18, 'type': 'money'}, {'label': 'Kredit (Rp)', 'width': 18, 'type': 'money'},
+                                           {'label': 'Mutasi (Rp)', 'width': 18, 'type': 'money'}, {'label': 'Saldo Akhir (Rp)', 'width': 20, 'type': 'money'}],
+         'rows': tpl_rows},
+        {'name': 'Petunjuk', 'columns': [{'label': 'Petunjuk', 'width': 110}], 'rows': [[x] for x in (
+            f"Saldo awal go-live {co['name']} per {co['go_live_date']}.",
+            "Isi kolom 'Saldo Awal (Rp)' di sisi Normal Balance akun. Angka negatif = saldo di sisi sebaliknya.",
+            "Tanpa kolom Saldo Awal, dua kolom 'Debit (Rp)' dan 'Kredit (Rp)' dibaca sebagai saldo awal.",
+            "Kolom yang wajib: 'Chart of Account' (kode akun 000-000-000-0000) dan Saldo Awal (atau Debit/Kredit). Kolom lain hanya keterangan.",
+            "Baris dengan Saldo Awal kosong tidak mengubah akun tersebut. Isi 0 untuk mengosongkan saldo.",
+            "Business Area dan Segment (opsional): akun yang sama boleh muncul di beberapa baris dengan Business Area / Segment "
+            "berbeda; saldo awal akun = jumlah barisnya dan rinciannya tampil per BA / Segment di Trial Balance.",
+            "Business Area dan Segment harus sudah ada di Master Data Perusahaan (kolom Branch).",
+            "Setelah upload, angka masuk ke Trial Balance untuk diperiksa; klik Save untuk menyimpan.",
+            "Debit, Kredit dan Saldo Akhir (opsional) = Trial Balance periode From – To dari sistem lama. Angka ini hanya DICEK: "
+            "dibandingkan dengan Debit, Kredit, Mutasi dan Saldo Akhir di catatan.id per akun, tidak dibukukan.",
+            "Mutasi dihitung otomatis dari Debit dan Kredit di sisi Normal Balance (kolom Mutasi di file ini berisi rumus).",
+            "Saldo Akhir di file dicek = Saldo Awal + Mutasi; bila berbeda muncul peringatan (file tetap diproses).",
+            "Akun valas (mis. Bank - FC) diisi manual karena butuh saldo valas dan saldo rupiah.",
+        )]},
+    ])
+    return data, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'template-saldo-awal.xlsx'
+
+
+@route('POST', r'/api/c/(\d+)/opening/import', roles=ROLE_WRITE)
+def opening_import(ctx, body, cid):
+    """Read an uploaded Excel / CSV of opening balances and return them per account. Nothing is saved here:
+    the Trial Balance page fills the Saldo Awal inputs and the user saves them (with Sumber = Excel)."""
+    company_guard(ctx.conn, cid)
+    try:
+        table = exporters.read_table(body.get('filename') or 'x.xlsx', base64.b64decode(body.get('data') or '', validate=True))
+    except Exception as e:
+        raise HttpError(400, f"File tidak bisa dibaca: {e}")
+    hrow, idx = None, {}
+    for n, r in enumerate(table[:15]):
+        heads = [_ob_head(x) for x in r]
+        found = {k: heads.index(a) for k, alts in OB_COLS.items() for a in alts if a in heads}
+        if 'code' in found and ('open' in found or 'debit' in found or 'credit' in found):
+            hrow, idx = n, found
+            break
+    if hrow is None:
+        raise HttpError(400, "Kolom tidak ditemukan. Wajib ada kolom 'Chart of Account' dan 'Saldo Awal (Rp)' "
+                             "(atau 'Debit (Rp)' dan 'Kredit (Rp)'). Gunakan template.")
+    accts = {r['code']: r for r in rows(ctx.conn.execute(
+        "SELECT id, code, name, is_header, normal_balance, currency FROM accounts WHERE company_id=?", (cid,)))}
+    # Trial Balance file (Saldo Awal with Debit / Kredit): Debit and Kredit are the movement of the period, only checked
+    # against the books; without a Saldo Awal column they are the opening balance on the debit / credit side
+    tb_mode = 'open' in idx and ('debit' in idx or 'credit' in idx)
+    out, errors, seen, by_acct, warnings, check = [], [], {}, {}, [], {}
+    known_ba = {r[0] for r in ctx.conn.execute("SELECT DISTINCT business_area FROM branches WHERE company_id=? AND business_area<>''",
+                                              (cid,)) if r[0]}
+    known_seg = {r[0].lower(): r[0] for r in ctx.conn.execute(
+        "SELECT DISTINCT segment FROM branches WHERE company_id=? AND segment<>''", (cid,)) if r[0]}
+    for n, r in enumerate(table[hrow + 1:], start=hrow + 2):
+        def g(k):
+            i = idx.get(k)
+            return r[i] if i is not None and i < len(r) else ''
+        code = str(g('code')).strip()
+        if re.fullmatch(r'\d{13}', code):
+            code = f"{code[:3]}-{code[3:6]}-{code[6:9]}-{code[9:]}"
+        vals = [g(k) for k in ('open', 'debit', 'credit', 'close') if k in idx]
+        if not code and not any(str(v).strip() for v in vals):
+            continue
+        if not any(str(v).strip() for v in vals):
+            continue                                   # no amount on this row: leave the account as it is
+        a = accts.get(code)
+        if not code:
+            errors.append({'row': n, 'error': 'Chart of Account kosong'}); continue
+        if not a:
+            errors.append({'row': n, 'error': f'Akun {code} tidak ada di Chart of Account'}); continue
+        sgn = 1 if a['normal_balance'] == 'D' else -1
+        try:
+            if tb_mode:
+                has_open = bool(str(g('open')).strip())
+                amt = parse_amount(g('open'))
+                mv_d, mv_c = parse_amount(g('debit')), parse_amount(g('credit'))
+                close = parse_amount(g('close')) if str(g('close')).strip() else None
+            elif 'open' in idx and str(g('open')).strip():
+                amt = parse_amount(g('open'))
+            else:
+                sd = parse_amount(g('debit')) - parse_amount(g('credit'))
+                amt = sgn * sd
+        except (ValueError, AccountingError):
+            errors.append({'row': n, 'error': f'{code}: angka tidak valid'}); continue
+        if tb_mode and a['is_header']:
+            continue                                   # a Trial Balance's header rows are subtotals: not read
+        if a['is_header']:
+            if amt:
+                errors.append({'row': n, 'error': f'{code} adalah akun header; saldo awal diisi di akun di bawahnya'})
+            continue
+        if (a['currency'] or 'IDR') != 'IDR' and tb_mode:
+            has_open = False        # foreign-currency account: checked in rupiah, its opening is entered by hand
+        elif (a['currency'] or 'IDR') != 'IDR':
+            if amt:
+                errors.append({'row': n, 'error': f'{code} akun valas ({a["currency"]}): isi saldo awal manual di Trial Balance'})
+            continue
+        ba = str(g('ba') or '').strip().upper()[:12]
+        sgm = str(g('seg') or '').strip()[:60]
+        if ba and known_ba and ba not in known_ba:
+            errors.append({'row': n, 'error': f'Business Area {ba} tidak ada di Master Data Perusahaan (Branch)'}); continue
+        if sgm and known_seg and sgm.lower() not in known_seg:
+            errors.append({'row': n, 'error': f'Segment {sgm} tidak ada di Master Data Perusahaan (Branch)'}); continue
+        sgm = known_seg.get(sgm.lower(), sgm)
+        key = (code, ba, sgm)
+        if key in seen:
+            errors.append({'row': n, 'error': f"{code}{f' / BA {ba}' if ba else ''}{f' / Segment {sgm}' if sgm else ''} muncul dua kali "
+                                              f"(baris {seen[key]} dan {n})"}); continue
+        seen[key] = n
+        if tb_mode:
+            calc = amt + sgn * (mv_d - mv_c)
+            if close is not None and close != calc:
+                warnings.append({'row': n, 'error': f"{code}: Saldo Akhir di file {_rp(close)} ≠ Saldo Awal + Mutasi {_rp(calc)} "
+                                                    f"(selisih {_rp(close - calc)})"})
+            c_ = check.setdefault(a['id'], {'account_id': a['id'], 'code': code, 'row': n, 'opening': 0, 'debit': 0, 'credit': 0,
+                                            'closing': 0, 'closing_given': False})
+            c_['opening'] += amt
+            c_['debit'] += mv_d
+            c_['credit'] += mv_c
+            c_['closing'] += calc if close is None else close
+            c_['closing_given'] = c_['closing_given'] or close is not None
+            if not has_open:
+                continue                               # no Saldo Awal on this row: the account's opening stays as it is
+        r_ = by_acct.get(a['id'])
+        if r_ is None:
+            r_ = by_acct[a['id']] = {'row': n, 'account_id': a['id'], 'code': code, 'opening_balance': 0, 'areas': []}
+            out.append(r_)
+        r_['opening_balance'] += amt
+        r_['areas'].append({'business_area': ba, 'segment': sgm, 'amount': amt})
+    for r_ in out:   # one line without BA / Segment = no split
+        if len(r_['areas']) == 1 and not r_['areas'][0]['business_area'] and not r_['areas'][0]['segment']:
+            r_['areas'] = []
+    for c_ in check.values():
+        c_['mutation'] = (1 if accts[c_['code']]['normal_balance'] == 'D' else -1) * (c_['debit'] - c_['credit'])
+    return {'rows': out, 'errors': errors, 'filename': body.get('filename') or '', 'mode': 'tb' if tb_mode else 'opening',
+            'check': list(check.values()), 'warnings': warnings}
+
+
+def _rp(minor):
+    """1.500.000 / -2.500,50 (Indonesian style) for messages."""
+    t = f"{abs(minor) / 100:,.2f}".replace(',', 'x').replace('.', ',').replace('x', '.')
+    return ('-' if minor < 0 else '') + (t[:-3] if t.endswith(',00') else t)
 
 
 # ------------------------------------------------- receivables & payables
@@ -1275,6 +1631,224 @@ def r_assets_fiscal(ctx, q, cid):
     return assets.fiscal_comparison(ctx.conn, cid, q1(q, 'year', dt.date.today().year, int))
 
 
+# ------------------------------------------ PSAK 71 / PSAK 73 / investments
+
+def _ym_body(body):
+    try:
+        return int(body.get('year')), int(body.get('month'))
+    except (TypeError, ValueError):
+        raise HttpError(400, "Year and month are required.")
+
+
+@route('GET', r'/api/c/(\d+)/ecl')
+def r_ecl(ctx, q, cid):
+    company_guard(ctx.conn, cid)
+    return psak.ecl(ctx.conn, cid, date_param(q, 'as_of', today()), q1(q, 'source', 'auto'))
+
+
+@route('PUT', r'/api/c/(\d+)/ecl/config', roles=ROLE_WRITE)
+def r_ecl_config(ctx, body, cid):
+    company_guard(ctx.conn, cid)
+    return psak.save_ecl_config(ctx.conn, cid, ctx.user, body, ctx.ip)
+
+
+@route('POST', r'/api/c/(\d+)/ecl/run', roles=ROLE_WRITE)
+def r_ecl_run(ctx, body, cid):
+    company_guard(ctx.conn, cid)
+    as_of = parse_date(body.get('as_of') or today()).isoformat()
+    return {'journal_id': psak.run_ecl(ctx.conn, cid, ctx.user, as_of, bool(body.get('submit', True)), ctx.ip,
+                                       body.get('source') or 'auto')}
+
+
+AR_COLS = {
+    'customer_code': ('kode pelanggan', 'customer code', 'kode customer', 'kode'),
+    'customer_name': ('nama pelanggan', 'customer name', 'nama customer', 'pelanggan', 'customer', 'nama'),
+    'invoice': ('no invoice', 'nomor invoice', 'no faktur', 'nomor faktur', 'invoice', 'faktur', 'no dokumen', 'dokumen'),
+    'invoice_date': ('tanggal invoice', 'tgl invoice', 'tanggal faktur', 'invoice date', 'tanggal', 'tgl'),
+    'due_date': ('jatuh tempo', 'tanggal jatuh tempo', 'tgl jatuh tempo', 'due date', 'due'),
+    'amount': ('sisa piutang', 'saldo piutang', 'outstanding', 'saldo', 'sisa', 'piutang', 'amount', 'nilai'),
+    'account_code': ('akun piutang', 'chart of account', 'kode akun', 'account'),
+}
+
+
+def parse_xl_date(v):
+    """Date from an Excel cell: serial number, yyyy-mm-dd, dd/mm/yyyy or dd-mm-yyyy. Empty = None."""
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return None
+    if isinstance(v, (int, float)) or re.fullmatch(r'\d{5}(\.\d+)?', str(v).strip()):
+        return (dt.date(1899, 12, 30) + dt.timedelta(days=int(float(v)))).isoformat()
+    t = str(v).strip()[:10]
+    for fmt in ('%Y-%m-%d', '%d/%m/%Y', '%d-%m-%Y', '%d.%m.%Y', '%Y/%m/%d'):
+        try:
+            return dt.datetime.strptime(t, fmt).date().isoformat()
+        except ValueError:
+            pass
+    raise ValueError(t)
+
+
+@route('GET', r'/api/c/(\d+)/ecl/upload-template', raw=True)
+def r_ecl_template(ctx, q, cid):
+    co = company_guard(ctx.conn, cid)
+    cfg = psak.ecl_config(ctx.conn, cid)
+    accts = rows(ctx.conn.execute(f"SELECT code, name FROM accounts WHERE id IN ({','.join('?' * len(cfg['receivable_account_ids'])) or 'NULL'})",
+                                  cfg['receivable_account_ids']))
+    cust = rows(ctx.conn.execute("SELECT code, name FROM partners WHERE company_id=? AND kind<>'SUPPLIER' AND is_active=1 ORDER BY code",
+                                 (cid,)))
+    data = exporters.build_xlsx([
+        {'name': 'Data AR', 'columns': [{'label': 'Kode Pelanggan', 'width': 16}, {'label': 'Nama Pelanggan', 'width': 34},
+                                        {'label': 'No. Invoice', 'width': 20}, {'label': 'Tanggal Invoice', 'width': 16},
+                                        {'label': 'Jatuh Tempo', 'width': 16}, {'label': 'Sisa Piutang (Rp)', 'width': 20},
+                                        {'label': 'Akun Piutang', 'width': 22}],
+         'rows': [[c['code'], c['name'], '', '', '', '', accts[0]['code'] if len(accts) == 1 else ''] for c in cust[:200]]},
+        {'name': 'Petunjuk', 'columns': [{'label': 'Petunjuk', 'width': 110}], 'rows': [[x] for x in (
+            f"Data umur piutang (AR aging) {co['name']} untuk perhitungan PSAK 71.",
+            "Satu baris per invoice yang masih terbuka. Kolom wajib: Tanggal Invoice (atau Jatuh Tempo) dan Sisa Piutang (Rp).",
+            "Jatuh Tempo kosong = Tanggal Invoice + termin standar di Pengaturan PSAK 71.",
+            "Tanggal boleh format Excel, 2026-12-31 atau 31/12/2026. Angka boleh 1.500.000 atau 1500000.",
+            "Kode Pelanggan dicocokkan dengan Master Data pelanggan; kalau tidak ada, Nama Pelanggan dipakai apa adanya.",
+            "Sisa piutang negatif = kelebihan bayar / uang muka pelanggan (tidak dihitung ECL).",
+            "Akun Piutang (opsional) = kode akun di Chart of Account, untuk rekonsiliasi per akun.",
+            "Upload untuk satu tanggal menggantikan upload sebelumnya di tanggal yang sama.",
+            "Akun piutang: " + ', '.join(f"{a['code']} {a['name']}" for a in accts),
+        )]},
+    ])
+    return data, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', 'template-data-AR-PSAK71.xlsx'
+
+
+@route('POST', r'/api/c/(\d+)/ecl/upload', roles=ROLE_WRITE)
+def r_ecl_upload(ctx, body, cid):
+    company_guard(ctx.conn, cid)
+    as_of = parse_date(body.get('as_of') or today()).isoformat()
+    fname = body.get('filename') or 'x.xlsx'
+    try:
+        table = exporters.read_table(fname, base64.b64decode(body.get('data') or '', validate=True))
+    except Exception as e:
+        raise HttpError(400, f"File tidak bisa dibaca: {e}")
+    hrow, idx = None, {}
+    for n, r in enumerate(table[:15]):
+        heads = [_ob_head(x) for x in r]
+        found = {}
+        for k, alts in AR_COLS.items():
+            for a in alts:
+                if a in heads and heads.index(a) not in found.values():
+                    found[k] = heads.index(a)
+                    break
+        if 'amount' in found and ('invoice_date' in found or 'due_date' in found):
+            hrow, idx = n, found
+            break
+    if hrow is None:
+        raise HttpError(400, "Kolom tidak ditemukan. Wajib ada 'Sisa Piutang (Rp)' dan 'Tanggal Invoice' atau 'Jatuh Tempo'. "
+                             "Gunakan template.")
+    items, errors = [], []
+    for n, r in enumerate(table[hrow + 1:], start=hrow + 2):
+        def g(k):
+            i = idx.get(k)
+            return r[i] if i is not None and i < len(r) else ''
+        if not str(g('amount')).strip():
+            continue
+        try:
+            amt = parse_amount(g('amount'))
+        except (ValueError, AccountingError):
+            errors.append({'row': n, 'error': 'Sisa piutang bukan angka'}); continue
+        if not amt:
+            continue
+        try:
+            inv_d, due_d = parse_xl_date(g('invoice_date')), parse_xl_date(g('due_date'))
+        except ValueError as e:
+            errors.append({'row': n, 'error': f'Tanggal tidak valid: {e}'}); continue
+        if not inv_d and not due_d:
+            errors.append({'row': n, 'error': 'Tanggal Invoice dan Jatuh Tempo kosong'}); continue
+        if (inv_d or due_d) > as_of and amt > 0 and inv_d and inv_d > as_of:
+            errors.append({'row': n, 'error': f'Tanggal invoice {inv_d} sesudah tanggal perhitungan {as_of}'}); continue
+        code = str(g('account_code')).strip()
+        if re.fullmatch(r'\d{13}', code):
+            code = f"{code[:3]}-{code[3:6]}-{code[6:9]}-{code[9:]}"
+        items.append({'row_no': n, 'customer_code': str(g('customer_code')).strip() or None,
+                      'customer_name': str(g('customer_name')).strip() or None, 'invoice': str(g('invoice')).strip() or None,
+                      'invoice_date': inv_d or due_d, 'due_date': due_d, 'account_code': code or None, 'amount': amt})
+    if errors:
+        raise AccountingError(f"File ditolak: {len(errors)} kesalahan. Tidak ada data yang disimpan.", details=errors)
+    return psak.save_ecl_upload(ctx.conn, cid, ctx.user, as_of, fname, items, ctx.ip)
+
+
+@route('DELETE', r'/api/c/(\d+)/ecl/upload', roles=ROLE_WRITE)
+def r_ecl_upload_delete(ctx, body, cid):
+    company_guard(ctx.conn, cid)
+    psak.delete_ecl_upload(ctx.conn, cid, ctx.user, parse_date(body.get('as_of') or today()).isoformat(), ctx.ip)
+    return {'ok': True}
+
+
+@route('GET', r'/api/c/(\d+)/leases')
+def r_leases(ctx, q, cid):
+    company_guard(ctx.conn, cid)
+    as_of = date_param(q, 'as_of', today())
+    return {'as_of': as_of, 'leases': psak.lease_register(ctx.conn, cid, as_of)}
+
+
+@route('GET', r'/api/c/(\d+)/leases/(\d+)')
+def r_lease(ctx, q, cid, lid):
+    company_guard(ctx.conn, cid)
+    return psak.lease_detail(ctx.conn, cid, int(lid))
+
+
+@route('POST', r'/api/c/(\d+)/leases', roles=ROLE_WRITE)
+def r_lease_create(ctx, body, cid):
+    company_guard(ctx.conn, cid)
+    return psak.create_lease(ctx.conn, cid, ctx.user, body, ctx.ip)
+
+
+@route('DELETE', r'/api/c/(\d+)/leases/(\d+)', roles=ROLE_WRITE)
+def r_lease_delete(ctx, body, cid, lid):
+    company_guard(ctx.conn, cid)
+    psak.delete_lease(ctx.conn, cid, ctx.user, int(lid), ctx.ip)
+    return {'ok': True}
+
+
+@route('GET', r'/api/c/(\d+)/lease-run')
+def r_lease_run_preview(ctx, q, cid):
+    company_guard(ctx.conn, cid)
+    d = parse_date(q1(q, 'date', today()))
+    return psak.lease_run_preview(ctx.conn, cid, q1(q, 'year', d.year, int), q1(q, 'month', d.month, int))
+
+
+@route('POST', r'/api/c/(\d+)/lease-run', roles=ROLE_WRITE)
+def r_lease_run(ctx, body, cid):
+    company_guard(ctx.conn, cid)
+    y, m = _ym_body(body)
+    return {'journal_id': psak.run_leases(ctx.conn, cid, ctx.user, y, m, bool(body.get('submit', True)), ctx.ip)}
+
+
+@route('GET', r'/api/c/(\d+)/investments')
+def r_investments(ctx, q, cid):
+    company_guard(ctx.conn, cid)
+    return psak.investments(ctx.conn, cid, date_param(q, 'as_of', today()))
+
+
+@route('GET', r'/api/c/(\d+)/investments/(\d+)')
+def r_investment(ctx, q, cid, iid):
+    company_guard(ctx.conn, cid)
+    return psak.investment_detail(ctx.conn, cid, int(iid))
+
+
+@route('GET', r'/api/c/(\d+)/investments/(\d+)/investee-profit')
+def r_investee_profit(ctx, q, cid, iid):
+    company_guard(ctx.conn, cid)
+    return psak.investee_profit(ctx.conn, cid, int(iid), date_param(q, 'from', today()[:4] + '-01-01'),
+                                date_param(q, 'to', today()))
+
+
+@route('POST', r'/api/c/(\d+)/investments', roles=ROLE_WRITE)
+def r_investment_create(ctx, body, cid):
+    company_guard(ctx.conn, cid)
+    return psak.create_investment(ctx.conn, cid, ctx.user, body, ctx.ip)
+
+
+@route('POST', r'/api/c/(\d+)/investments/(\d+)/moves', roles=ROLE_WRITE)
+def r_investment_move(ctx, body, cid, iid):
+    company_guard(ctx.conn, cid)
+    return psak.investment_move(ctx.conn, cid, ctx.user, int(iid), body, ctx.ip)
+
+
 # ------------------------------------------------------ FX revaluation
 
 def _rates_from(q_or_body, is_query=True):
@@ -1318,8 +1892,9 @@ def general_ledger(ctx, q, cid):
     begin = book.cumulative(day_before(d_from)) if d_from > book.go_live else {c: book.opening(c) for c in book.accounts}
     params = [cid, d_from, d_to]
     extra = ''
-    if book.branch_id:
-        extra += ' AND j.branch_id=?'; params.append(book.branch_id)
+    b_sql, b_par = book.branch_sql()
+    extra += ' ' + b_sql
+    params += b_par
     if book.cost_center_id:
         extra += ' AND l.cost_center_id=?'; params.append(book.cost_center_id)
     codes = {a['code'] for a in sel}
@@ -1358,13 +1933,21 @@ def trial_balance(ctx, q, cid):
     book = book_for(ctx.conn, cid, q)
     begin = book.cumulative(day_before(d_from)) if d_from > book.go_live else {c: book.opening(c) for c in book.accounts}
     mv = book.sums(d_from, d_to)
+    # debit / credit = every posted entry of the company's books; adj_* = the Adjustment (AJ) part of it;
+    # el_* = elimination entries at consolidation level (scope CONSOL, kept by the group parent), outside the books
+    adj = book.sums(d_from, d_to, only_types=('AJ',))
+    el = book.consol_sums(d_from, d_to)
     accts = rows(ctx.conn.execute("SELECT id, code, name, category, parent_id, is_header, normal_balance FROM accounts "
                                   "WHERE company_id=? ORDER BY code", (cid,)))
     by_id = {a['id']: a for a in accts}
     for a in accts:
         d, c = mv.get(a['code'], (0, 0)) if not a['is_header'] else (0, 0)
-        a.update({'opening': begin.get(a['code'], 0) if not a['is_header'] else 0, 'debit': d, 'credit': c})
+        ad, ac = adj.get(a['code'], (0, 0)) if not a['is_header'] else (0, 0)
+        ed, ec = el.get(a['code'], (0, 0)) if not a['is_header'] else (0, 0)
+        a.update({'opening': begin.get(a['code'], 0) if not a['is_header'] else 0, 'debit': d, 'credit': c,
+                  'adj_debit': ad, 'adj_credit': ac, 'el_debit': ed, 'el_credit': ec})
         a['ending'] = a['opening'] + d - c
+        a['ending_el'] = a['ending'] + ed - ec
         lvl, p = 0, a['parent_id']
         while p and lvl < 10:
             lvl += 1
@@ -1375,16 +1958,41 @@ def trial_balance(ctx, q, cid):
             p = a['parent_id']
             while p:
                 h = by_id[p]
-                for k in ('opening', 'debit', 'credit', 'ending'):
+                for k in ('opening', 'debit', 'credit', 'ending', 'adj_debit', 'adj_credit', 'el_debit', 'el_credit', 'ending_el'):
                     h[k] += a[k]
                 p = h['parent_id']
     post = [a for a in accts if not a['is_header']]
-    totals = {k: sum(a[k] for a in post) for k in ('opening', 'debit', 'credit', 'ending')}
+    totals = {k: sum(a[k] for a in post) for k in ('opening', 'debit', 'credit', 'ending', 'adj_debit', 'adj_credit', 'el_debit', 'el_credit', 'ending_el')}
     totals['opening_debit'] = sum(a['opening'] for a in post if a['opening'] > 0)
     totals['opening_credit'] = -sum(a['opening'] for a in post if a['opening'] < 0)
     totals['ending_debit'] = sum(a['ending'] for a in post if a['ending'] > 0)
     totals['ending_credit'] = -sum(a['ending'] for a in post if a['ending'] < 0)
-    return {'from': d_from, 'to': d_to, 'accounts': accts, 'totals': totals,
+    # per Business Area / Segment, for the split rows on the Trial Balance: balance at From (opening split per area +
+    # earlier movements of the area's branches) and the movement of the period (from the journal's branch)
+    areas = {}
+
+    def area(code, ba, sg):
+        k = (ba or None, sg or None)
+        lst = areas.setdefault(code, {})
+        return lst.setdefault(k, {'business_area': k[0], 'segment': k[1], 'opening': 0, 'debit': 0, 'credit': 0})
+    fba, fsg = book.area or ('', '')
+    for code, splits in book.opening_by_area().items():
+        for (ba, sg), v in splits.items():
+            if (not fba or ba == fba) and (not fsg or sg == fsg) and not (book.branch_id or book.cost_center_id):
+                area(code, ba, sg)['opening'] += v
+    if d_from > book.go_live:
+        for code, v in book.sums_by_area('0001-01-01', day_before(d_from)).items():
+            for ba, sg, d, c in v:
+                area(code, ba, sg)['opening'] += d - c
+    for code, v in book.sums_by_area(d_from, d_to, exclude_types=('AJ',)).items():
+        for ba, sg, d, c in v:
+            x = area(code, ba, sg)
+            x['debit'] += d
+            x['credit'] += c
+    areas = {k: sorted([x for x in v.values() if x['opening'] or x['debit'] or x['credit']],
+                       key=lambda x: (x['business_area'] is None, x['business_area'] or '', x['segment'] is None, x['segment'] or ''))
+             for k, v in areas.items()}
+    return {'from': d_from, 'to': d_to, 'accounts': accts, 'totals': totals, 'areas': {k: v for k, v in areas.items() if v},
             'balanced': totals['debit'] == totals['credit'] and (book._filtered() or totals['ending'] == 0),
             'filtered': book._filtered()}
 
@@ -1396,7 +2004,10 @@ def r_balance_sheet(ctx, q, cid):
     company_guard(ctx.conn, cid)
     as_of = date_param(q, 'as_of', today())
     cmp = q1(q, 'compare_to')
-    return reports.balance_sheet(Book(ctx.conn, [cid]), as_of, parse_date(cmp).isoformat() if cmp else None)
+    book = Book(ctx.conn, [cid])
+    bs = reports.bs_layout(reports.balance_sheet(book, as_of, parse_date(cmp).isoformat() if cmp else None), ctx.conn)
+    bs['tb_check'] = reports.bs_reconcile(book, bs)
+    return bs
 
 
 @route('GET', r'/api/c/(\d+)/income-statement')
@@ -1699,18 +2310,34 @@ def r_settings(ctx, body, cid):
 
 # ------------------------------------------------------- consolidation
 
-@route('GET', r'/api/consolidation')
-def r_consolidation(ctx, q):
+def _group_parent(conn, q):
     parent = q1(q, 'parent', None, int)
     if parent is None:
-        r = ctx.conn.execute(
+        r = conn.execute(
             "SELECT id FROM companies p WHERE is_active=1 AND parent_id IS NULL AND EXISTS (SELECT 1 FROM companies s WHERE "
             "s.parent_id=p.id AND s.is_active=1 AND COALESCE(s.entity_status,'SUBSIDIARY_DIRECT')='SUBSIDIARY_DIRECT') ORDER BY id LIMIT 1").fetchone()
         if not r:
             raise HttpError(404, "No consolidation group configured: set a company's status to subsidiary of a parent.")
         parent = r[0]
+    return parent
+
+
+@route('GET', r'/api/consolidation/group')
+def r_consolidation_group(ctx, q):
+    """The consolidation group: its parent (where elimination entries are kept) and members."""
+    parent = _group_parent(ctx.conn, q)
+    ids = group_members(ctx.conn, parent)
+    ents = rows(ctx.conn.execute(f"SELECT id, code, name, company_code FROM companies WHERE id IN ({','.join('?' * len(ids))}) "
+                                 "ORDER BY parent_id IS NOT NULL, id", ids))
+    return {'parent_id': parent, 'entities': ents}
+
+
+@route('GET', r'/api/consolidation')
+def r_consolidation(ctx, q):
+    parent = _group_parent(ctx.conn, q)
     ids = group_members(ctx.conn, parent)
     out = reports.consolidation(ctx.conn, ids, date_param(q, 'as_of', today()))
+    out['parent_id'] = parent
     out['associates'] = rows(ctx.conn.execute(
         f"SELECT code, name FROM companies WHERE is_active=1 AND entity_status='ASSOCIATE' AND parent_id IN ({','.join('?' * len(ids))})", ids))
     return out
@@ -1950,6 +2577,9 @@ class Handler(BaseHTTPRequestHandler):
                     user = one(conn.execute(
                         "SELECT u.* FROM sessions s JOIN users u ON u.id=s.user_id WHERE s.token=? AND s.expires_at>? AND u.is_active=1",
                         (token_hash, dt.datetime.utcnow().isoformat())))
+                if not user and DEV_MODE:
+                    # Development mode: no sign-in needed; act as the dev user (default admin).
+                    user = one(conn.execute("SELECT * FROM users WHERE username=? AND is_active=1", (DEV_USER,)))
                 if not user:
                     raise HttpError(401, "Authentication required.")
                 if user['role'] not in roles:
@@ -2002,12 +2632,17 @@ def main():
         seed()
     c = connect()
     init_schema(c)  # upgrades an existing database in place (new tables / columns)
+    with Tx(c):
+        sync_fs_lines(c)  # Financial Statement Mapping choices from server/fs_lines.csv
+        # one COA for all companies: a company without accounts (e.g. a newly added one) gets server/coa_standard.csv
+        for cid, n in install_coa_for_empty_companies(c).items():
+            print(f"Company {cid}: standard Chart of Accounts installed ({n} accounts).")
     c.close()
     srv = ThreadingHTTPServer((host, port), Handler)
     srv.daemon_threads = True
     print(f"catatan.id running at http://{host}:{port}  (demo users: admin / akuntan / approver / auditor — password Demo#2026)")
     if DEV_MODE:
-        print("DEVELOPMENT MODE: sign in with a username and an empty password. Do not use in production.")
+        print(f"DEVELOPMENT MODE: login skipped, requests run as '{DEV_USER}'. Do not use in production.")
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

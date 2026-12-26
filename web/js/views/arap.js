@@ -4,24 +4,36 @@ import {
 } from '../core.js';
 import { barChart } from '../charts.js';
 
-const TABS = [['ar', 'Receivables aging'], ['ap', 'Payables aging'], ['partners', 'Customers & suppliers'], ['statement', 'Statement of account']];
 const KIND_LABEL = { CUSTOMER: 'Customer', SUPPLIER: 'Supplier', BOTH: 'Customer & supplier' };
+// Account Receivable and Account Payable are two separate menus (#/ar, #/ap) built from the same subledger code.
+const SIDES = {
+  AR: { path: 'ar', title: 'Account Receivable', sub: 'Piutang usaha per customer', who: 'Customer', whos: 'Customers', kinds: ['CUSTOMER', 'BOTH'],
+    tabs: [['aging', 'Aging piutang'], ['partners', 'Customers'], ['statement', 'Kartu piutang']] },
+  AP: { path: 'ap', title: 'Account Payable', sub: 'Utang usaha per supplier', who: 'Supplier', whos: 'Suppliers', kinds: ['SUPPLIER', 'BOTH'],
+    tabs: [['aging', 'Aging utang'], ['partners', 'Suppliers'], ['statement', 'Kartu utang']] },
+};
+// partners on one side: customers for AR, suppliers for AP ("Customer & supplier" on both)
+const onSide = (side, p) => SIDES[side].kinds.includes(p.kind);
 
-export async function render(view) {
+export const renderAR = (view) => render(view, 'AR');
+export const renderAP = (view) => render(view, 'AP');
+
+export async function render(view, side = 'AR') {
   reset(view);
+  const S = SIDES[side];
   const q = qs();
-  const tab = q.get('tab') || 'ar';
-  setCrumbs(state.companies.find((c) => c.id === state.cid)?.code || '', 'Receivables & Payables');
+  const tab = S.tabs.some(([k]) => k === q.get('tab')) ? q.get('tab') : 'aging';
+  setCrumbs(state.companies.find((c) => c.id === state.cid)?.code || '', S.title);
   view.innerHTML = `
-  <div class="page-head"><div><h1>Receivables &amp; Payables</h1><div class="sub">Customer and supplier subledgers · from posted journals · in ${esc(unitLabel())}</div></div>
+  <div class="page-head"><div><h1>${S.title}</h1><div class="sub">${S.sub} · dari jurnal yang sudah diposting · dalam ${esc(unitLabel())}</div></div>
     <div class="actions" id="acts"></div></div>
-  <div class="tabs" id="tabs">${TABS.map(([k, l]) => `<a data-t="${k}" class="${k === tab ? 'on' : ''}">${l}</a>`).join('')}</div>
+  <div class="tabs" id="tabs">${S.tabs.map(([k, l]) => `<a data-t="${k}" class="${k === tab ? 'on' : ''}">${l}</a>`).join('')}</div>
   <div id="box"></div>`;
-  $('#tabs', view).addEventListener('click', (e) => { const a = e.target.closest('a[data-t]'); if (a) { setQs({ tab: a.dataset.t }); render(view); } });
+  $('#tabs', view).addEventListener('click', (e) => { const a = e.target.closest('a[data-t]'); if (a) { setQs({ tab: a.dataset.t }); render(view, side); } });
   const box = $('#box', view);
-  if (tab === 'partners') return partners(box, view);
-  if (tab === 'statement') return statement(box, view);
-  return aging(box, view, tab === 'ap' ? 'AP' : 'AR');
+  if (tab === 'partners') return partners(box, view, side);
+  if (tab === 'statement') return statement(box, view, side);
+  return aging(box, view, side);
 }
 
 // ------------------------------------------------------------------ aging
@@ -76,7 +88,7 @@ async function aging(box, view, kind) {
   ];
   const foot = `<tr><td colspan="3">Total</td>${d.buckets.map((b) => `<td class="num" data-v="${t[b.key]}">${money(t[b.key])}</td>`).join('')}<td class="num" data-v="${t.total}"><b>${money(t.total)}</b></td><td class="num">${t.total ? pct(t.overdue / t.total * 100, 0) : '–'}</td><td></td></tr>
     ${t.advance ? `<tr><td colspan="3">of which advances / overpayments (netted)</td><td colspan="${d.buckets.length + 3}" class="num">(${money(t.advance)})</td></tr>` : ''}`;
-  dataTable($('#tbl', box), { columns: cols, rows: d.rows, pageSize: 0, footer: foot, onRow: (r) => { go(`#/arap?tab=statement&partner=${r.partner_id}&to=${asOf}`); }, emptyText: `No open ${who} balances.` });
+  dataTable($('#tbl', box), { columns: cols, rows: d.rows, pageSize: 0, footer: foot, onRow: (r) => { go(`#/${SIDES[kind].path}?tab=statement&partner=${r.partner_id}&to=${asOf}`); }, emptyText: `No open ${who} balances.` });
   $('#apply', box).onclick = () => { setQs({ as_of: $('#f-asof', box).value }); aging(box, view, kind); };
   $('#pdf', view).onclick = printView;
   $('#xls', view).onclick = () => exportXlsx(`${isAR ? 'AR' : 'AP'}-aging-${asOf}`, [{
@@ -90,10 +102,12 @@ async function aging(box, view, kind) {
 }
 
 // --------------------------------------------------------------- partners
-async function partners(box, view) {
+async function partners(box, view, side) {
+  const S = SIDES[side], isAR = side === 'AR';
   const d = await capi('/partners');
-  $('#acts', view).innerHTML = can.write() ? '<button class="btn btn-gold" id="add">+ New customer / supplier</button>' : '';
-  box.innerHTML = `<div class="filters"><label>Search<input id="s" placeholder="Code or name"></label><label>Kind<select id="k"><option value="">All</option>${Object.entries(KIND_LABEL).map(([k, v]) => `<option value="${k}">${v}</option>`).join('')}</select></label>
+  d.partners = d.partners.filter((p) => onSide(side, p));
+  $('#acts', view).innerHTML = can.write() ? `<button class="btn btn-gold" id="add">+ New ${S.who.toLowerCase()}</button>` : '';
+  box.innerHTML = `<div class="filters"><label>Search<input id="s" placeholder="Code or name"></label><label>Kind<select id="k"><option value="">All</option>${S.kinds.map((k) => `<option value="${k}">${KIND_LABEL[k]}</option>`).join('')}</select></label>
     <span class="spacer"></span><span class="dim small">Balances as at ${fmtDate(d.as_of)} · click a row to edit</span></div><div id="tbl"></div>`;
   const cols = [
     { key: 'code', label: 'Code', render: (r) => `<span class="mono">${esc(r.code)}</span>` },
@@ -101,10 +115,9 @@ async function partners(box, view) {
     { key: 'kind', label: 'Kind', render: (r) => KIND_LABEL[r.kind] },
     { key: 'npwp', label: 'NPWP', cls: 'mono small' },
     { key: 'terms_days', label: 'Terms', num: true, render: (r) => `${r.terms_days} d` },
-    { key: 'credit_limit', label: 'Credit limit', money: true },
-    { key: 'receivable', label: 'Receivable', money: true },
-    { key: 'payable', label: 'Payable', money: true },
-    { key: 'st', label: '', nosort: true, render: (r) => `<a href="#/arap?tab=statement&partner=${r.id}">Statement →</a>` },
+    ...(isAR ? [{ key: 'credit_limit', label: 'Credit limit', money: true }, { key: 'receivable', label: 'Piutang', money: true }]
+      : [{ key: 'payable', label: 'Utang', money: true }]),
+    { key: 'st', label: '', nosort: true, render: (r) => `<a href="#/${S.path}?tab=statement&partner=${r.id}">${isAR ? 'Kartu piutang' : 'Kartu utang'} →</a>` },
   ];
   const tbl = dataTable($('#tbl', box), { columns: cols, rows: d.partners, pageSize: 50, onRow: (r) => (can.write() ? edit(r) : null) });
   const filter = () => {
@@ -118,11 +131,11 @@ async function partners(box, view) {
   function edit(p) {
     const others = state.companies.filter((c) => c.id !== state.cid);
     modal({
-      title: p ? `Edit ${p.code} · ${p.name}` : 'New customer / supplier',
+      title: p ? `Edit ${p.code} · ${p.name}` : `New ${S.who.toLowerCase()}`,
       body: `<form id="pf" class="form-grid">
         <label>Code<input name="code" value="${esc(p?.code || '')}" required maxlength="20"></label>
         <label class="span2">Name<input name="name" value="${esc(p?.name || '')}" required></label>
-        <label>Kind<select name="kind">${Object.entries(KIND_LABEL).map(([k, v]) => `<option value="${k}" ${p?.kind === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+        <label>Kind<select name="kind">${Object.entries(KIND_LABEL).map(([k, v]) => `<option value="${k}" ${(p ? p.kind : (isAR ? 'CUSTOMER' : 'SUPPLIER')) === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
         <label>Payment terms (days)<input name="terms_days" class="num" value="${p?.terms_days ?? 30}"></label>
         <label>Credit limit (Rp, 0 = none)<input name="credit_limit" class="num" value="${p ? p.credit_limit / 100 : 0}"></label>
         <label>NPWP<input name="npwp" value="${esc(p?.npwp || '')}"></label>
@@ -142,7 +155,7 @@ async function partners(box, view) {
             await capi(p ? `/partners/${p.id}` : '/partners', { method: p ? 'PUT' : 'POST', body });
             close(); toast('Saved', 'ok');
             state.lookups = await capi('/lookups');
-            partners(box, view);
+            partners(box, view, side);
           } catch (err) { $('#pf-err', el).textContent = err.message; }
         };
       },
@@ -151,15 +164,17 @@ async function partners(box, view) {
 }
 
 // -------------------------------------------------------------- statement
-async function statement(box, view) {
+async function statement(box, view, side) {
+  const S = SIDES[side];
   const q = qs();
-  const list = state.lookups.partners || [];
+  const list = (state.lookups.partners || []).filter((x) => onSide(side, x) || String(x.id) === q.get('partner'));
   const pid = +(q.get('partner') || list[0]?.id || 0);
   const to = q.get('to') || todayStr();
   const from = q.get('from') || `${to.slice(0, 4)}-01-01`;
   $('#acts', view).innerHTML = '<button class="btn" id="xls">⬇ Excel</button><button class="btn" id="pdf">⎙ PDF</button>';
-  if (!pid) { box.innerHTML = '<div class="empty">No customers or suppliers yet.</div>'; return; }
+  if (!pid) { box.innerHTML = `<div class="empty">No ${S.whos.toLowerCase()} yet.</div>`; return; }
   const d = await capi(`/partners/${pid}/statement?from=${from}&to=${to}`);
+  d.ledgers = d.ledgers.filter((L) => L.kind === side);   // only the receivable (AR) or the payable (AP) card
   const p = d.partner;
   const ledgerHtml = (L) => {
     const isAR = L.kind === 'AR';
@@ -178,15 +193,15 @@ async function statement(box, view) {
   };
   box.innerHTML = `
   ${printHead(`Statement of Account — ${p.name}`, `${fmtDate(from)} – ${fmtDate(to)} · ${unitLabel()}`)}
-  <div class="filters"><label>Customer / supplier<select id="f-p">${options(list, pid, { label: (x) => `${x.code} · ${x.name}` })}</select></label>
+  <div class="filters"><label>${S.who}<select id="f-p">${options(list, pid, { label: (x) => `${x.code} · ${x.name}` })}</select></label>
     <label>From<input type="date" id="f-from" value="${from}"></label><label>To<input type="date" id="f-to" value="${to}"></label><button class="btn btn-primary" id="apply">Apply</button></div>
   <div class="card" style="margin-bottom:16px"><div class="row" style="gap:28px;flex-wrap:wrap">
     <div><div class="dim small">Name</div><b>${esc(p.name)}</b> <span class="mono dim">${esc(p.code)}</span></div>
     <div><div class="dim small">Kind</div>${KIND_LABEL[p.kind]}</div><div><div class="dim small">NPWP</div><span class="mono">${esc(p.npwp || '–')}</span></div>
     <div><div class="dim small">Terms</div>${p.terms_days} days</div><div><div class="dim small">Credit limit</div>${p.credit_limit ? money(p.credit_limit) : '–'}</div>
     <div><div class="dim small">Address</div>${esc(p.address || '–')}</div></div></div>
-  ${d.ledgers.map(ledgerHtml).join('') || '<div class="empty">No receivable or payable activity for this partner.</div>'}`;
-  $('#apply', box).onclick = () => { setQs({ tab: 'statement', partner: $('#f-p', box).value, from: $('#f-from', box).value, to: $('#f-to', box).value }); statement(box, view); };
+  ${d.ledgers.map(ledgerHtml).join('') || `<div class="empty">Tidak ada ${side === 'AR' ? 'piutang' : 'utang'} untuk ${esc(p.name)}.</div>`}`;
+  $('#apply', box).onclick = () => { setQs({ tab: 'statement', partner: $('#f-p', box).value, from: $('#f-from', box).value, to: $('#f-to', box).value }); statement(box, view, side); };
   $('#f-p', box).onchange = () => $('#apply', box).click();
   $('#pdf', view).onclick = printView;
   $('#xls', view).onclick = () => exportXlsx(`statement-${p.code}-${to}`, d.ledgers.map((L) => ({

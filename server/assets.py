@@ -549,4 +549,4 @@ def fiscal_comparison(conn, company_id, year):
     treatments = {r[0] for r in conn.execute(
         f"SELECT fiscal_treatment FROM accounts WHERE id IN ({','.join('?' * len(exp_ids)) or 'NULL'})", list(exp_ids))}
     return {'year': year, 'assets': out, 'commercial': tc, 'fiscal': tf, 'difference': tc - tf,
-            'applies': bool(out) and treatments <= {'DEDUCTIBLE'}, 'as_of': end}
+            'applies': bool(out) and treatments <= {'DEDUCTIBLE', 'NONE'}, 'as_of': end}

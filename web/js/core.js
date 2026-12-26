@@ -375,3 +375,58 @@ export function resizableColumns(table, key) {
     });
   });
 }
+
+// Left-right scrolling for a wide table: a scroll bar above the table (kept in step with the table's own one at the
+// bottom) with ◀ ▶ buttons, and click-and-drag on the table to slide it sideways. Hidden while the table fits.
+export function hScroll(wrap) {
+  if (!wrap || wrap.dataset.hs) return;
+  wrap.dataset.hs = '1';
+  const bar = document.createElement('div');
+  bar.className = 'hbar no-print';
+  bar.innerHTML = `<button type="button" class="btn btn-sm hbar-btn" data-d="-1" title="Geser ke kiri" aria-label="Geser ke kiri">◀</button>
+    <div class="hbar-track" title="Geser kiri – kanan"><div class="hbar-fill"></div></div>
+    <button type="button" class="btn btn-sm hbar-btn" data-d="1" title="Geser ke kanan" aria-label="Geser ke kanan">▶</button>`;
+  wrap.before(bar);
+  const track = bar.querySelector('.hbar-track'), fill = bar.querySelector('.hbar-fill');
+  let lock = false;
+  const sync = (from, to) => {
+    if (lock || Math.abs(to.scrollLeft - from.scrollLeft) < 1) return;
+    lock = true; to.scrollLeft = from.scrollLeft; requestAnimationFrame(() => { lock = false; });
+  };
+  track.addEventListener('scroll', () => sync(track, wrap));
+  wrap.addEventListener('scroll', () => sync(wrap, track));
+  const size = () => {
+    const over = wrap.scrollWidth > wrap.clientWidth + 1;
+    bar.hidden = !over;
+    wrap.classList.toggle('hs-pan', over);
+    fill.style.width = `${wrap.scrollWidth}px`;
+    track.style.width = '';
+    track.scrollLeft = wrap.scrollLeft;
+  };
+  bar.querySelectorAll('.hbar-btn').forEach((b) => {
+    b.onclick = () => wrap.scrollBy({ left: +b.dataset.d * Math.max(200, wrap.clientWidth * 0.6) });
+  });
+  // drag to slide: a short click still works as a click (opens the row); a drag does not
+  let drag = null, moved = false;
+  wrap.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0 || e.target.closest('input, select, textarea, button, a, .col-grip, label') || !wrap.classList.contains('hs-pan')) return;
+    drag = { x: e.clientX, left: wrap.scrollLeft, id: e.pointerId };
+    moved = false;
+  });
+  wrap.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const dx = e.clientX - drag.x;
+    if (!moved && Math.abs(dx) < 6) return;
+    if (!moved) { moved = true; wrap.setPointerCapture(e.pointerId); wrap.classList.add('hs-dragging'); }
+    wrap.scrollLeft = drag.left - dx;
+  });
+  const end = () => { drag = null; wrap.classList.remove('hs-dragging'); };
+  wrap.addEventListener('pointerup', end);
+  wrap.addEventListener('pointercancel', end);
+  wrap.addEventListener('click', (e) => { if (moved) { e.stopPropagation(); e.preventDefault(); moved = false; } }, true);
+  const ro = new ResizeObserver(size);
+  ro.observe(wrap);
+  const t = wrap.querySelector('table');
+  if (t) ro.observe(t);
+  size();
+}

@@ -1,0 +1,140 @@
+key,statement,section,label
+cash,BS,CA,Kas dan Setara Kas
+ar,BS,CA,Piutang Usaha
+piutang_lain_lain,BS,CA,Piutang Lain-lain
+pendapatan_yang_belum_ditagih,BS,CA,Pendapatan yang belum Ditagih
+inventory,BS,CA,Persediaan
+investasi_pada_surat_berharga,BS,CA,Investasi pada Surat Berharga
+prepaid,BS,CA,Biaya Dibayar Di Muka dan Uang Muka Lainnya
+prepaid_tax,BS,CA,Pajak Dibayar Di Muka
+perlengkapan_gudang,BS,CA,Perlengkapan Gudang
+investasi_pada_entitas_asosiasi,BS,NCA,Investasi pada Entitas Asosiasi
+goodwill,BS,NCA,Goodwill
+deposito_berjangka_yang_dibatasi_penggun,BS,NCA,Deposito Berjangka yang Dibatasi Penggunaanya
+estimasi_tagihan_pajak,BS,NCA,Estimasi Tagihan Pajak
+deferred_tax_asset,BS,NCA,"Aset Pajak Tangguhan, neto"
+fixed_assets,BS,NCA,"Aset Tetap, neto"
+aset_hak_guna_neto,BS,NCA,"Aset Hak Guna, neto"
+uang_muka_pembelian_aset_tetap,BS,NCA,Uang Muka Pembelian Aset Tetap
+aset_tak_berwujud_neto,BS,NCA,"Aset tak berwujud, neto"
+aset_tidak_lancar_lainnya,BS,NCA,Aset Tidak Lancar Lainnya
+peralatan_gudang,BS,NCA,Peralatan Gudang
+penyusutan_peralatan_gudang,BS,NCA,Penyusutan Peralatan Gudang
+pinjaman_jangka_pendek,BS,CL,Pinjaman Jangka Pendek
+ap,BS,CL,Utang Usaha
+other_cl,BS,CL,Utang Lain-lain
+utang_deviden,BS,CL,Utang Deviden
+pendapatan_diterima_di_muka,BS,CL,Pendapatan Diterima Di Muka
+liabilitas_sewa_jangka_pendek,BS,CL,Liabilitas Sewa - Jangka Pendek
+accrued,BS,CL,Biaya Masih Harus Dibayar
+tax_payable,BS,CL,Utang Pajak
+liabilitas_imbalan_kerja_jangka_pendek,BS,CL,Liabilitas Imbalan Kerja - Jangka Pendek
+utang_leasing_jangka_pendek,BS,CL,Utang Leasing - Jangka Pendek
+st_loan,BS,CL,Pinjaman Bank - Jangka Pendek
+provisi_neto,BS,CL,"Provisi, neto"
+lt_loan,BS,NCL,Pinjaman Bank - Jangka Panjang
+utang_leasing_jangka_panjang,BS,NCL,Utang Leasing - Jangka Panjang
+liabilitas_pajak_tangguhan_neto,BS,NCL,"Liabilitas Pajak Tangguhan, neto"
+liabilitas_sewa_jangka_panjang,BS,NCL,Liabilitas Sewa - Jangka Panjang
+employee_benefit,BS,NCL,Liabilitas Imbalan Kerja - Jangka Panjang
+utang_obligasi,BS,NCL,Utang Obligasi
+share_capital,BS,EQ,Modal saham
+apic,BS,EQ,Tambahan Modal Disetor
+komponen_ekuitas_lainnya,BS,EQ,Komponen Ekuitas Lainnya
+penghasilan_komprehensif_lainnya,BS,EQ,Penghasilan Komprehensif Lainnya
+retained_earnings,BS,EQ,Saldo Laba
+kepentingan_non_pengendali,BS,EQ,Kepentingan non-pengendali
+saham_treasuri,BS,EQ,Saham Treasuri
+pengukuran_kembali_atas_imbalan_kerja_ka,BS,EQ,Pengukuran Kembali atas Imbalan Kerja Karyawan
+pajak_penghasilan_terkait_pos_yang_tidak,BS,EQ,Pajak Penghasilan Terkait Pos yang tidak akan Direklasifikasi ke Laba (Rugi)
+penyesuaian_lainnya_atas_pendapatan_komp,BS,EQ,Penyesuaian Lainnya atas Pendapatan Komprehensif Lainnya yang tidak akan Di Reklasifikasi ke Laba (Rugi)
+auction_fee,IS,REV,Auction Fee
+auction_service,IS,REV,Auction service
+car_pooling,IS,REV,Car Pooling
+cargo_share_technology,IS,REV,Cargo Share Technology
+electronic_services_fixaja,IS,REV,Electronic services (Fixaja)
+express_anteraja,IS,REV,Express (Anteraja)
+gadai,IS,REV,Gadai
+jasa_layanan_management_fee_fmos,IS,REV,Jasa layanan (Management Fee) - FMOS
+logistic_services,IS,REV,Logistic services
+retur_potongan,IS,REV,Retur/potongan
+sale_of_used_vehicles,IS,REV,Sale of used vehicles
+share_cars,IS,REV,Share Cars
+share_fleet,IS,REV,Share Fleet
+warehouse_management,IS,REV,Warehouse management
+cost_of_used_vehicles_sold,IS,COGS,Cost of used vehicles sold
+expedition_subcon_expenses_logistic,IS,COGS,Expedition & Subcon expenses - logistic
+freight,IS,COGS,Freight
+service_cost,IS,COGS,Service cost
+bad_debt_expe,IS,OPEX,Bad debt expe
+bank_adminsitration,IS,OPEX,Bank Adminsitration
+biaya_sewa_hub_dan_staging_point,IS,OPEX,Biaya sewa hub dan staging point
+building_equipment,IS,OPEX,Building equipment
+building_maintenance_repair,IS,OPEX,Building Maintenance & Repair
+computer_equipment,IS,OPEX,Computer equipment
+depreciation,IS,OPEX,Depreciation
+depreciation_aset_hak_guna,IS,OPEX,Depreciation - aset hak guna
+driver,IS,OPEX,Driver
+driver_fee,IS,OPEX,Driver fee
+education_and_training,IS,OPEX,Education and training
+entertainment_and_donation,IS,OPEX,Entertainment and donation
+final_tax,IS,OPEX,Final tax
+gasoline,IS,OPEX,Gasoline
+gps_service,IS,OPEX,GPS Service
+hub_equipment_and_staging_point,IS,OPEX,Hub equipment and staging point
+insurance,IS,OPEX,Insurance
+inter_branch,IS,OPEX,Inter-branch
+land_and_building_rental,IS,OPEX,Land and building rental
+maintenance,IS,OPEX,Maintenance
+management_fee,IS,OPEX,Management Fee
+office_supplies,IS,OPEX,Office supplies
+outsourcing_admin_b2b,IS,OPEX,Outsourcing Admin B2B
+outsourcing_brand,IS,OPEX,Outsourcing BRAND
+outsourcing_courier_fee,IS,OPEX,Outsourcing courier fee
+outsourcing_fee,IS,OPEX,Outsourcing fee
+outsourcing_ga,IS,OPEX,Outsourcing GA
+outsourcing_hub_staging_operator,IS,OPEX,Outsourcing Hub & Staging Operator
+outsourcing_inventory,IS,OPEX,Outsourcing Inventory
+outsourcing_qa,IS,OPEX,Outsourcing QA
+outsourcing_spg,IS,OPEX,Outsourcing SPG
+outsourcing_transportation,IS,OPEX,Outsourcing Transportation
+own_risk,IS,OPEX,Own Risk
+packaging,IS,OPEX,Packaging
+passanger_vehicle_lease_autopool,IS,OPEX,"Passanger vehicle lease, autopool"
+payment_gateway,IS,OPEX,Payment Gateway
+printing,IS,OPEX,Printing
+professional_fees,IS,OPEX,Professional fees
+recruitment,IS,OPEX,Recruitment
+rental_interbranch,IS,OPEX,Rental - interbranch
+restribution,IS,OPEX,Restribution
+retributions,IS,OPEX,Retributions
+salaries_and_allowances,IS,OPEX,Salaries and allowances
+sea_passage_fee,IS,OPEX,Sea passage fee
+security_and_cleaning_expenses,IS,OPEX,Security and cleaning expenses
+opex_selling,IS,OPEX,Selling exp
+server_rental,IS,OPEX,Server Rental
+shipping_and_postage,IS,OPEX,Shipping and postage
+tax_expenses,IS,OPEX,Tax expenses
+transportation_and_parking,IS,OPEX,Transportation and parking
+travelling,IS,OPEX,Travelling
+uniform,IS,OPEX,Uniform
+vehicle_maintenance_services,IS,OPEX,Vehicle maintenance (Services)
+vehicle_maintenance_sparepart,IS,OPEX,Vehicle maintenance (Sparepart)
+vehicles_rental,IS,OPEX,Vehicles rental
+vehicles_rental_interbranch,IS,OPEX,Vehicles rental - interbranch
+vehicles_taxes,IS,OPEX,Vehicles taxes
+warehouse,IS,OPEX,Warehouse
+water_electricity_and_internet,IS,OPEX,"Water, electricity and internet"
+commission_income_refund,IS,OI,Commission income (refund)
+equity_in_net_earning_or_loss_of_subsidi,IS,OI,Equity in net earning or loss of subsidiary
+finance_income_neto,IS,OI,"Finance income, neto"
+fine_revenue_from_customers,IS,OI,Fine revenue from customers
+foreign_exchange_gain_loss_neto,IS,OI,"Foreign exchange gain (loss), neto"
+gain_on_disposal_of_fixed_assets,IS,OI,Gain on disposal of fixed assets
+gain_or_loss_investasi,IS,OI,Gain or Loss Investasi
+other_income,IS,OI,Other operating income
+interest_expense,IS,OE,Interest expense
+minority_interest,IS,OE,Minority interest
+other_expense,IS,OE,Others
+income_tax,IS,TAX,Kini
+tangguhan,IS,TAX,Tangguhan
